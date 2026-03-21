@@ -1,0 +1,498 @@
+/**
+ * Helpers: node/component paths, UUID checks, asset path resolution, inspector summaries.
+ */
+
+/** Merge position.x / scale.x style paths into full Vec3 set-property writes. */
+export async function normalizeSetProperty(
+  uuid: string,
+  path: string,
+  value: unknown,
+  explicitType?: string
+): Promise<{ path: string; dump: { type: string; value: unknown }; record?: boolean }> {
+  const p = String(path).trim();
+  const m = p.match(/^(position|scale|rotation|eulerAngles)\.(x|y|z)$/i);
+  if (m) {
+    const [, base, axis] = m;
+    let current: { x: number; y: number; z: number } = { x: 0, y: 0, z: 0 };
+    try {
+      const nodeDump = await Editor.Message.request("scene", "query-node", uuid) as any;
+      if (nodeDump && nodeDump[base] && nodeDump[base].value && typeof nodeDump[base].value === "object") {
+        const v = nodeDump[base].value;
+        current = { x: Number(v.x) || 0, y: Number(v.y) || 0, z: Number(v.z) || 0 };
+      }
+    } catch (_) {}
+    const num = Number(value);
+    if (axis.toLowerCase() === "x") current.x = num;
+    else if (axis.toLowerCase() === "y") current.y = num;
+    else current.z = num;
+    return { path: base, dump: { type: "cc.Vec3", value: current }, record: true };
+  }
+  if (p.toLowerCase() === "layer") {
+    const layerValue = Math.floor(Number(value)) || 0;
+    return { path: "layer", dump: { type: "cc.Integer", value: layerValue }, record: true };
+  }
+  const m2 = p.match(/^(contentSize|anchorPoint)(?:\.(x|y|width|height))?$/i);
+  if (m2) {
+    const [, base, axis] = m2;
+    const isContentSize = base.toLowerCase() === "contentsize";
+    let current: Record<string, number> = isContentSize ? { width: 100, height: 100 } : { x: 0.5, y: 0.5 };
+    let compIdx = 0;
+    try {
+      const nodeDump = await Editor.Message.request("scene", "query-node", uuid) as any;
+      if (nodeDump && nodeDump.__comps__) {
+        const comps = Array.isArray(nodeDump.__comps__) ? nodeDump.__comps__ : Object.keys(nodeDump.__comps__).map((k: string) => nodeDump.__comps__[k]);
+        const idx = comps.findIndex((c: any) => getCompType(c).includes("UITransform"));
+        if (idx >= 0) compIdx = idx;
+        const valObj = comps[compIdx]?.__value__ ?? comps[compIdx]?.value;
+        const raw = valObj && valObj[base];
+        if (raw != null && typeof raw === "object" && !Array.isArray(raw)) {
+          const v = (raw as any).value != null ? (raw as any).value : raw;
+          if (isContentSize && ("width" in v || "height" in v)) current = { width: Number((v as any).width) || 100, height: Number((v as any).height) || 100 };
+          else if (!isContentSize && ("x" in v || "y" in v)) current = { x: Number((v as any).x) ?? 0.5, y: Number((v as any).y) ?? 0.5 };
+        }
+      }
+    } catch (_) {}
+    if (axis) {
+      const num = Number(value);
+      const a = axis.toLowerCase();
+      if (isContentSize) {
+        if (a === "width") current.width = num;
+        else if (a === "height") current.height = num;
+        else if (a === "x") current.width = num;
+        else if (a === "y") current.height = num;
+      } else {
+        if (a === "x") current.x = num;
+        else if (a === "y") current.y = num;
+      }
+    } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const v = value as Record<string, unknown>;
+      if (isContentSize) {
+        if (v.width !== undefined) current.width = Number(v.width) || 100;
+        if (v.height !== undefined) current.height = Number(v.height) || 100;
+      } else {
+        if (v.x !== undefined) current.x = Number(v.x) ?? 0.5;
+        if (v.y !== undefined) current.y = Number(v.y) ?? 0.5;
+      }
+    }
+    const type = isContentSize ? "cc.Size" : "cc.Vec2";
+    return { path: `components/${compIdx}/__value__/${base}`, dump: { type, value: current }, record: true };
+  }
+  const type = explicitType || (typeof value as string);
+  const cocosType = type === "number" ? "cc.Float" : type === "boolean" ? "cc.Boolean" : type === "string" ? "cc.String" : type === "integer" ? "cc.Integer" : type;
+  return { path: p, dump: { type: cocosType, value }, record: true };
+}
+
+/** Flatten nested objects to leaf path -> value for set_project_config. */
+export function flattenConfigValue(pathPrefix: string, value: unknown): Array<{ path: string; value: unknown }> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return [{ path: pathPrefix, value }];
+  }
+  const out: Array<{ path: string; value: unknown }> = [];
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    const v = (value as Record<string, unknown>)[key];
+    const subPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+    if (v !== null && typeof v === "object" && !Array.isArray(v) && (v as object).constructor === Object) {
+      out.push(...flattenConfigValue(subPath, v));
+    } else {
+      out.push({ path: subPath, value: v });
+    }
+  }
+  return out;
+}
+
+/** After set-property, notify scene; snapshot is done in save_project, not here. */
+export function notifySceneNodeChanged(nodeUuid: string): void {
+  try {
+    Editor.Message.broadcast("scene:notify-node-changed", nodeUuid);
+  } catch (_) {}
+  try {
+    Editor.Message.broadcast("scene:component-changed", nodeUuid);
+  } catch (_) {}
+}
+
+/** True if string is valid Cocos asset/node uuid; empty string clears refs. */
+export function isValidUuid(s: string): boolean {
+  if (typeof s !== "string") return false;
+  const t = s.trim();
+  if (t.length === 0) return true;
+  if (t.length < 10) return false;
+  if (/^[0-9a-fA-F-]{32,36}$/.test(t)) return true;
+  if (/^[0-9a-zA-Z+/=\-_@]+$/.test(t) && t.length <= 128) return true;
+  return false;
+}
+
+/** Find resource property by name across all components when component is omitted. */
+export function resolveComponentPropertyPathByPropertyOnly(
+  nodeDump: any,
+  property: string
+): { index: number; pathSlash: string; pathDot: string; pathDotDirect: string; dumpType?: string; isAsset?: boolean } | null {
+  let comps = nodeDump && nodeDump.__comps__;
+  if (!comps) return null;
+  if (!Array.isArray(comps)) {
+    const keys = Object.keys(comps).filter((k) => /^\d+$/.test(k)).map((k) => parseInt(k, 10)).sort((a, b) => a - b);
+    comps = keys.map((k) => (comps as any)[k]);
+  }
+  const propL = String(property).toLowerCase();
+  for (let i = 0; i < comps.length; i++) {
+    const comp = comps[i];
+    const valueObj = comp && (comp.__value__ !== undefined ? comp.__value__ : comp.value);
+    if (!valueObj || typeof valueObj !== "object") continue;
+    for (const key of Object.keys(valueObj)) {
+      if (key.startsWith("__")) continue;
+      const prop = valueObj[key];
+      const isAssetLike = prop && typeof prop === "object" && (prop.__uuid__ != null || prop.type === "cc.Asset" || /SpriteFrame|Texture|Asset/.test(String(prop.type)));
+      if (!isAssetLike) continue;
+      const keyL = key.toLowerCase();
+      if (keyL === propL || keyL.includes(propL) || propL.includes(keyL)) {
+        const p = prop as any;
+        let dumpType = p && p.type ? String(p.type) : "cc.Asset";
+        if (key.toLowerCase() === "spriteframe") dumpType = "cc.SpriteFrame";
+        return {
+          index: i,
+          pathSlash: `components/${i}/__value__/${key}`,
+          pathDot: `__comps__.${i}.value.${key}`,
+          pathDotDirect: `__comps__.${i}.${key}`,
+          dumpType,
+          isAsset: true
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/** Parse uuid from string or { uuid } / { __uuid__ }; throws if invalid. Empty clears ref. */
+export function parseAndValidateUuid(value: unknown, fieldName: string): string {
+  let uuid: string;
+  if (value != null && typeof value === "object" && ("__uuid__" in value || "uuid" in value)) {
+    uuid = String((value as any).uuid ?? (value as any).__uuid__).trim();
+  } else if (typeof value === "string") {
+    uuid = value.trim();
+  } else {
+    throw new Error(`${fieldName} must be uuid string or object { uuid } / { __uuid__ }`);
+  }
+  if (!isValidUuid(uuid)) throw new Error(`${fieldName}: invalid Cocos uuid (or empty to clear), length=${uuid.length}`);
+  return uuid;
+}
+
+/**
+ * Resolve main asset uuid to SpriteFrame sub-asset uuid for set-property.
+ * Pass-through if already contains @; else subAssets from asset-db or @f9941 for images.
+ */
+export async function resolveSpriteFrameUuid(mainOrSubUuid: string): Promise<string> {
+  const s = String(mainOrSubUuid).trim();
+  if (!s) throw new Error("asset uuid is empty");
+  if (s.includes("@")) return s;
+  let info: any = null;
+  try {
+    info = await Editor.Message.request("asset-db", "query-asset-info", s);
+  } catch (_) {
+    throw new Error(`asset missing or inaccessible: ${s}`);
+  }
+  if (!info || (info.uuid == null && info.__uuid__ == null)) {
+    throw new Error(`asset not found: ${s}`);
+  }
+  const mainUuid = String(info.uuid ?? info.__uuid__).trim();
+  const targetType = "cc.spriteframe";
+  if (info.subAssets && typeof info.subAssets === "object") {
+    for (const key of Object.keys(info.subAssets)) {
+      const sub = info.subAssets[key];
+      if (sub && sub.type && String(sub.type).toLowerCase() === targetType) {
+        return String(sub.uuid ?? sub.__uuid__).trim();
+      }
+    }
+  }
+  const typeStr = info.type ? String(info.type).toLowerCase() : "";
+  if (typeStr.includes("image")) return mainUuid + "@f9941";
+  throw new Error(`asset is not an image; cannot use as SpriteFrame: ${s}`);
+}
+
+/** query-assets options from dump type (textures, prefabs, …). */
+export function getAssetQueryOptionsByDumpType(dumpType: string): { extname?: string[]; ccType?: string[] } {
+  const t = String(dumpType).toLowerCase();
+  if (t.includes("spriteframe") || t === "cc.spriteframe") return { extname: [".png", ".jpg", ".jpeg", ".webp"] };
+  if (t.includes("texture") || t.includes("imageasset")) return { extname: [".png", ".jpg", ".jpeg", ".webp"] };
+  if (t.includes("prefab")) return { extname: [".prefab"] };
+  if (t.includes("scene")) return { extname: [".scene"] };
+  if (t.includes("material")) return { extname: [".mtl", ".effect"] };
+  if (t.includes("spriteatlas") || t.includes("atlas")) return { extname: [".atlas", ".json"] };
+  if (t.includes("audioclip")) return { extname: [".mp3", ".wav", ".ogg"] };
+  if (t.includes("font")) return { extname: [".ttf", ".otf"] };
+  return { extname: [".png", ".jpg", ".prefab", ".scene"] };
+}
+
+/** Map JS values to Cocos dump type strings (cc.*) for set-property.
+ * spriteFrame property name forces cc.SpriteFrame. */
+export function toCocosDumpType(value: unknown, existingType?: string, propertyName?: string): string {
+  const prop = propertyName != null ? String(propertyName).trim().toLowerCase() : "";
+  if (prop.includes("spriteframe")) return "cc.SpriteFrame";
+  if (prop === "color") return "cc.Color";
+  if (prop.includes("spacing")) return "cc.Float";
+  if (prop === "string") return "cc.String";
+  if (existingType && typeof existingType === "string" && existingType.startsWith("cc.")) return existingType;
+  if (value === null || value === undefined) return existingType || "cc.String";
+  if (typeof value === "boolean") return "cc.Boolean";
+  if (typeof value === "number") return Number.isInteger(value) ? "cc.Integer" : "cc.Float";
+  if (typeof value === "string") return "cc.String";
+  if (typeof value === "object" && value !== null && "__uuid__" in value) return (existingType as string) || "cc.Asset";
+  return (existingType as string) || "cc.String";
+}
+
+/** Resolve project path or options list index to asset uuid. */
+export async function resolveAssetPathToUuid(
+  pathOrIndex: string | number,
+  opts?: { assetType?: string; optionsList?: Array<{ uuid?: string; path?: string; url?: string }> }
+): Promise<string> {
+  if (typeof pathOrIndex === "number") {
+    const list = opts?.optionsList || [];
+    const idx = Math.floor(pathOrIndex);
+    if (idx < 0 || idx >= list.length) throw new Error(`assetIndex ${pathOrIndex} out of range (${list.length} items)`);
+    const u = list[idx].uuid ?? (list[idx] as any).value?.uuid;
+    if (!u) throw new Error(`options[${idx}] has no uuid`);
+    const mainUuid = String(u).trim();
+    if (opts?.assetType && opts.assetType.toLowerCase().includes("spriteframe") && !mainUuid.includes("@")) {
+      return mainUuid + "@f9941";
+    }
+    return mainUuid;
+  }
+  const path = String(pathOrIndex).trim();
+  if (!path) throw new Error("assetPath is empty");
+  const candidates: string[] = [path];
+  if (!path.startsWith("assets/") && !path.startsWith("db://")) candidates.push("assets/" + path);
+  if (!path.startsWith("db://")) candidates.push("db://assets/" + path.replace(/^assets\/?/, ""));
+  const base = path.replace(/^assets\/?/, "").replace(/^db:\/\/assets\/?/, "");
+  if (!/\.(png|jpg|jpeg|webp|prefab|scene|mtl|effect|atlas|json|ttf|otf|mp3|wav|ogg)$/i.test(path)) {
+    candidates.push(path + ".png");
+    candidates.push("assets/" + path + ".png");
+    candidates.push(base + ".png");
+    candidates.push("assets/" + base + ".png");
+    candidates.push("db://assets/" + base + ".png");
+  }
+  for (const p of candidates) {
+    try {
+      const info = await Editor.Message.request("asset-db", "query-asset-info", p) as any;
+      if (info && (info.uuid != null || info.__uuid__ != null)) {
+        const mainUuid = String(info.uuid ?? info.__uuid__).trim();
+        // Pick matching sub-asset (SpriteFrame / Texture2D)
+        if (opts?.assetType) {
+          const targetType = opts.assetType.toLowerCase();
+          if (info.subAssets) {
+            for (const subKey of Object.keys(info.subAssets)) {
+              const subAsset = info.subAssets[subKey];
+              if (subAsset && subAsset.type && subAsset.type.toLowerCase() === targetType) {
+                return String(subAsset.uuid ?? subAsset.__uuid__).trim();
+              }
+            }
+          }
+          // Fallback: SpriteFrame on image main asset -> append @f9941
+          if (targetType.includes("spriteframe") && info.type && info.type.toLowerCase().includes("image")) {
+            return mainUuid + "@f9941";
+          }
+        }
+        return mainUuid;
+      }
+    } catch (_) {}
+  }
+  try {
+    const list = await Editor.Message.request("asset-db", "query-assets", { extname: [".png", ".jpg", ".jpeg", ".webp", ".prefab", ".scene"] }) as any[];
+    if (Array.isArray(list) && list.length > 0) {
+      const pathNorm = base.replace(/\\/g, "/").toLowerCase();
+      const pathSegments = pathNorm.split("/").filter(Boolean);
+      const lastSegment = pathSegments.length > 0 ? pathSegments[pathSegments.length - 1] : "";
+      for (const item of list) {
+        const p = (item.path ?? item.url ?? "").replace(/\\/g, "/");
+        const pNorm = p.toLowerCase();
+        if (!p) continue;
+        const uuid = item.uuid ?? item.value?.uuid;
+        if (!uuid) continue;
+        if (pNorm === pathNorm || pNorm.endsWith("/" + pathNorm) || pNorm.endsWith(pathNorm + ".png") ||
+            pNorm.includes("/" + pathNorm) || pNorm.includes(pathNorm + ".png") ||
+            (lastSegment && (pNorm.endsWith("/" + lastSegment) || pNorm.endsWith("/" + lastSegment + ".png")))) {
+
+          const mainUuid = String(uuid).trim();
+          if (opts?.assetType) {
+            const targetType = opts.assetType.toLowerCase();
+            if (targetType.includes("spriteframe") && /\.(png|jpg|jpeg|webp)$/.test(pNorm) && !mainUuid.includes("@")) {
+              return mainUuid + "@f9941";
+            }
+          }
+          return mainUuid;
+        }
+      }
+    }
+  } catch (_) {}
+  throw new Error(`Could not resolve asset uuid; tried: ${candidates.slice(0, 5).join(", ")} and query-assets`);
+}
+
+const COMPONENT_ALIASES: Record<string, string[]> = {
+  "label": ["label", "richview", "cc.label", "cc.richview"],
+  "cc.label": ["label", "richview", "cc.label", "cc.richview"],
+  "richview": ["richview", "label", "cc.richview", "cc.label"],
+  "cc.richview": ["richview", "label", "cc.richview", "cc.label"],
+  "widget": ["widget", "cc.widget", "uiwidget"],
+  "cc.widget": ["widget", "cc.widget", "uiwidget"],
+  "sprite": ["sprite", "cc.sprite", "spriterenderer", "cc.spriterenderer", "uisprite", "cc.uisprite"],
+  "cc.sprite": ["sprite", "cc.sprite", "spriterenderer", "cc.spriterenderer", "uisprite", "cc.uisprite"],
+};
+const PROPERTY_ALIASES: Record<string, string[]> = {
+  "string": ["string", "text"],
+  "text": ["text", "string"],
+  "spriteframe": ["spriteFrame", "spriteframe", "sprite_frame"],
+  "spriteFrame": ["spriteFrame", "spriteframe", "sprite_frame"],
+};
+
+function resolvePropFromValueObj(valueObj: any, property: string): { actualProp: string; prop: unknown } | null {
+  if (!valueObj || typeof valueObj !== "object") return null;
+  const propKeys = PROPERTY_ALIASES[property] || [property];
+  for (const key of propKeys) {
+    if (Object.prototype.hasOwnProperty.call(valueObj, key)) {
+      return { actualProp: key, prop: valueObj[key] };
+    }
+  }
+  const propL = String(property).toLowerCase();
+  for (const key of Object.keys(valueObj)) {
+    if (key.startsWith("__")) continue;
+    if (key.toLowerCase() === propL) return { actualProp: key, prop: valueObj[key] };
+  }
+  return null;
+}
+
+/** Component type string from dump (__type__ / type.value / type). */
+export function getCompType(c: any): string {
+  if (!c) return "";
+  if (c.__type__ != null && typeof c.__type__ === "string") return c.__type__;
+  if (c.type != null) {
+    if (typeof c.type === "string") return c.type;
+    if (typeof c.type === "object" && c.type.value != null) return String(c.type.value);
+  }
+  return "";
+}
+
+/** Resolve component index and property paths for set-property. */
+export function resolveComponentPropertyPath(
+  nodeDump: any,
+  component: number | string,
+  property: string
+): { index: number; pathSlash: string; pathDot: string; pathDotDirect: string; dumpType?: string; isAsset?: boolean } | null {
+  let comps = nodeDump && nodeDump.__comps__;
+  if (!comps) return null;
+  if (!Array.isArray(comps)) {
+    const keys = Object.keys(comps).filter((k) => /^\d+$/.test(k)).map((k) => parseInt(k, 10)).sort((a, b) => a - b);
+    comps = keys.map((k) => (comps as any)[k]);
+  }
+  if (!comps.length) return null;
+  let idx = -1;
+  if (typeof component === "number") {
+    idx = component >= 0 && component < comps.length ? component : -1;
+  } else {
+    const needle = String(component).trim().toLowerCase();
+    const aliases = COMPONENT_ALIASES[needle] || [needle];
+    const componentMatches: number[] = [];
+    for (let i = 0; i < comps.length; i++) {
+      const c = comps[i];
+      const name = (c && (c.value && c.value.name || c.name)) || "";
+      const type = getCompType(c);
+      const nameL = String(name).toLowerCase();
+      const typeL = String(type).toLowerCase();
+      const match = aliases.some((a) => nameL.includes(a) || typeL.includes(a) || nameL === a || typeL === a)
+        || nameL.includes(needle) || typeL.includes(needle);
+      if (match) componentMatches.push(i);
+    }
+    for (const i of componentMatches) {
+      const valueObj = comps[i] && (comps[i].__value__ !== undefined ? comps[i].__value__ : comps[i].value);
+      if (resolvePropFromValueObj(valueObj, property)) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0 && componentMatches.length > 0) idx = componentMatches[0];
+    if (idx < 0) {
+      for (let i = 0; i < comps.length; i++) {
+        const valueObj = comps[i] && (comps[i].__value__ !== undefined ? comps[i].__value__ : comps[i].value);
+        if (resolvePropFromValueObj(valueObj, property)) {
+          idx = i;
+          break;
+        }
+      }
+    }
+  }
+  if (idx < 0) return null;
+  const comp = comps[idx];
+  const valueObj = comp && (comp.__value__ !== undefined ? comp.__value__ : comp.value);
+  if (!valueObj) return null;
+  const resolved = resolvePropFromValueObj(valueObj, property);
+  if (!resolved) return null;
+  const { actualProp, prop } = resolved;
+  const p = prop as any;
+  const isAsset = prop && typeof prop === "object" && (p && (p.__uuid__ != null || p.type === "cc.Asset" || p.type === "cc.SpriteFrame"));
+  let dumpType = prop && typeof prop === "object" && p && p.type ? String(p.type) : (isAsset ? "cc.Asset" : "cc.String");
+  if (actualProp && String(actualProp).toLowerCase() === "spriteframe") dumpType = "cc.SpriteFrame";
+  return {
+    index: idx,
+    pathSlash: `components/${idx}/__value__/${actualProp}`,
+    pathDot: `__comps__.${idx}.value.${actualProp}`,
+    pathDotDirect: `__comps__.${idx}.${actualProp}`,
+    dumpType,
+    isAsset: !!isAsset || dumpType === "cc.SpriteFrame"
+  };
+}
+
+/** WYSIWYG inspector summary from Cocos 3.x dump: node keys and __comps__.i.prop paths. */
+export function buildNodeInspectorSummary(dump: any, nodeUuid: string): {
+  uuid: string;
+  name: string;
+  nodeProperties: Array<{ name: string; path: string; type: string; value: unknown; setHint: string }>;
+  components: Array<{ index: number; type: string; properties: Array<{ name: string; path: string; type: string; value: unknown; setHint: string }> }>;
+} {
+  const out = {
+    uuid: nodeUuid,
+    name: (dump?.name?.value ?? dump?.name ?? "") as string,
+    nodeProperties: [] as Array<{ name: string; path: string; type: string; value: unknown; setHint: string }>,
+    components: [] as Array<{ index: number; type: string; properties: Array<{ name: string; path: string; type: string; value: unknown; setHint: string }> }>,
+  };
+
+  for (const key of Object.keys(dump || {})) {
+    if (key.startsWith("__")) continue;
+    const propDump = dump[key];
+    if (propDump && typeof propDump === "object" && "type" in propDump && "value" in propDump) {
+      const type = String(propDump.type);
+      const value = propDump.value;
+      const isAsset = value && typeof value === "object" && "__uuid__" in value;
+      out.nodeProperties.push({
+        name: key,
+        path: key,
+        type,
+        value: isAsset ? (value as any).__uuid__ : value,
+        setHint: `update_node(uuid, path="${key}", value=...)`,
+      });
+    }
+  }
+
+  const comps = dump?.__comps__;
+  if (Array.isArray(comps)) {
+    comps.forEach((comp: any, index: number) => {
+      const compType = comp?.__type__ ?? "Unknown";
+      const compSummary = { index, type: String(compType), properties: [] as Array<{ name: string; path: string; type: string; value: unknown; setHint: string }> };
+
+      for (const key of Object.keys(comp || {})) {
+        if (key.startsWith("__")) continue;
+        const propDump = comp[key];
+        if (propDump && typeof propDump === "object" && "type" in propDump && "value" in propDump) {
+          const type = String(propDump.type);
+          const value = propDump.value;
+          const isAsset = value && typeof value === "object" && "__uuid__" in value;
+          const enginePath = `__comps__.${index}.${key}`;
+          compSummary.properties.push({
+            name: key,
+            path: enginePath,
+            type,
+            value: isAsset ? (value as any).__uuid__ : value,
+            setHint: `update_node(uuid, path="${enginePath}", value=...)`,
+          });
+        }
+      }
+      out.components.push(compSummary);
+    });
+  }
+  return out;
+}

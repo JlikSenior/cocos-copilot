@@ -1,1 +1,1 @@
-"use strict";module.exports={description:"Cocos Copilot — Cocos Creator MCP 服务（场景、资源、脚本工具）",show_log:"输出日志"};
+"use strict";module.exports={description:"MCP 桥接：通过 HTTP 接口供 AI/外部工具操作 Cocos 场景与资源",show_log:"输出日志",toggle_debug:"切换 Debug 日志",reload_extension:"重新加载扩展"};

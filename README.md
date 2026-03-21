@@ -1,23 +1,56 @@
 # Cocos Copilot
 
-**MCP (Model Context Protocol) server for Cocos Creator.** Use Cursor, VS Code, or any MCP client to control scene, assets, and scripts from the editor via AI or automation.
+**MCP (Model Context Protocol) bridge for Cocos Creator.** Run the extension inside the editor so Cursor, VS Code, or any HTTP/MCP client can drive the scene, assets, and project settings through the same action set.
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph client [Client]
+    Cursor[Cursor MCP]
+    Script[HTTP scripts]
+  end
+  subgraph ext [Extension process]
+    HTTP["One HTTP server\n:18888 default"]
+  end
+  subgraph editor [Cocos Editor]
+    API["Editor.Message\nscene / asset-db / project / …"]
+  end
+  Cursor -->|/mcp| HTTP
+  Script -->|/command| HTTP
+  HTTP -->|internal fetch to /command| HTTP
+  HTTP --> API
+```
+
+1. **Single port** (default **`18888`**, override with **`CC_MCP_PORT`**): one Express app serves **`GET /`**, **`/health`**, **`/actions`**, **`POST /command`**, and **`/mcp`** (MCP Streamable HTTP from `@modelcontextprotocol/sdk`).
+2. **Command API**: `GET /actions` lists every action and `payload_schema`; `POST /command` runs `{ "action": "<name>", "payload": { … } }`.
+3. **MCP**: each action is a **tool with the same name** as `action`; the MCP layer `fetch`es `POST /command` on the same host/port. Compatibility tool **`execute_action`** forwards `{ action, payload }` to `/command`.
+
+Entry point: `source/main.ts` (`load` / `unload`). HTTP + MCP wiring: `source/mcp-host.ts`. Command dispatch: `source/post-command.ts`. Tool metadata: `source/actions-schema.ts` (`getActionsInfo()`).
 
 ---
 
 ## Features
 
-- **Scene**: Get scene tree, find node by path, create / update / delete nodes
-- **Assets**: Query by path, import / reimport, open in editor
-- **Scripts**: Generate component script stubs
-- **Dual transport**: WebSocket and Streamable HTTP (SSE) for Cursor and other clients
-- **Auth & safety**: Token-based auth; optional confirm token for destructive operations
+| Area | What you can do (representative actions) |
+|------|------------------------------------------|
+| **Scene** | `query_tree`, `query_node`, `create_node`, `delete_node`, `duplicate_node`, `set_parent`, `set_node_order`, `move_node_order`, `select_node`, `clear_selection`, `open_scene`, `query_scenes`, `clear_scene`, `undo`, `redo` |
+| **Properties** | `query_node_inspector`, `query_node_info`, `update_node`, `update_node_properties`, `set_component_property`, `set_asset_reference`, `query_property_asset_options`, `widget_set_full_stretch` |
+| **Components** | `add_component`, `instantiate_prefab`, `create_prefab` |
+| **Assets** | `query_assets`, `query_asset_info`, `refresh_assets`, `reimport_asset`, `create_asset`, `delete_asset`, `copy_asset`, `move_asset`, `open_asset`, `save_asset`, `clear_asset`, `query_asset_dependencies`, `query_asset_users` |
+| **Project** | `query_project_config`, `set_project_config`, `save_project`, `build_project` |
+| **Editor** | `ping`, `list_actions`, `get_console_logs`, `clear_console` / `clear_console_logs` |
+
+Full names, descriptions, and `payload_schema` are always available from **`GET http://127.0.0.1:<CC_MCP_PORT>/actions`** (default port **18888**, or the `list_actions` command).
 
 ---
 
 ## Requirements
 
-- **Cocos Creator** >= 3.8.8
-- **MCP client**: e.g. Cursor (built-in MCP), or VS Code with an MCP extension
+- **Cocos Creator** >= 3.8.8 (see `package.json` → `editor`)
+- **MCP client**: e.g. Cursor with MCP enabled, or any HTTP client for `/command`
 
 ---
 
@@ -27,7 +60,9 @@
 
 1. Open your project in Cocos Creator.
 2. **Extension Manager** → find **Cocos Copilot** → Install / Enable.
-3. Check the **Console**: you should see `[Cocos Copilot][info] MCP host started at ws://127.0.0.1:18888/mcp and http://127.0.0.1:18888/sse`.
+3. In **Console**, expect a line similar to:  
+   `[MCP Bridge] 已启动 http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp …`  
+   (exact text may follow your locale / build.)
 
 ### From source / clone
 
@@ -37,67 +72,95 @@ npm install
 npm run build
 ```
 
-Then load the extension in Creator (Extension Manager → Add extension → select this folder).
+The compiled entry is `dist/main.js` (`package.json` → `main`). **The folder you give to Creator must be the repo root** (the directory that contains `package.json`, `dist/`, `i18n/`, etc.).
+
+### Install into a Cocos Creator project
+
+Use either approach; both load the same extension.
+
+**A — Project `extensions` folder (good for teams / version control)**
+
+1. Build once (see above), or build **after** copying.
+2. Copy or clone this repo into your game project:
+
+   `YourGameProject/extensions/cocos-copilot/`
+
+   (The inner folder name is arbitrary; Creator reads `package.json` inside it. Package id in `package.json` is `cocos-mcp-bridge`.)
+
+3. If you copied **before** `npm run build`, open a terminal in `YourGameProject/extensions/cocos-copilot` and run `npm install` and `npm run build` there.
+4. Open **your game project** in Cocos Creator.
+5. **Extension Manager** (menu **Extension** / **扩展**) → open the **Project** (or equivalent) list → find **cocos-mcp-bridge** / Cocos Copilot → **Enable**.
+
+**B — Install from disk via Extension Manager**
+
+1. Build in the repo (`npm install` && `npm run build`).
+2. In Creator, **Extension Manager** → use **Install from disk** / **从本地路径安装** (wording varies by version) → select the **repo root folder** (the one containing `package.json`).
+3. Choose whether to install as a **project** or **global** extension when the editor asks; for one repo only, project-scoped is usually enough.
+
+After enabling, check the **Console** for the MCP Bridge startup line (default port **18888**).
 
 ---
 
 ## Cursor setup
 
-1. In Cocos Creator, enable Cocos Copilot and confirm the MCP server is running (see Console).
-2. In **Cursor**: open **Settings → MCP**.
-3. Add a new server with:
-   - **URL**: `http://127.0.0.1:18888/sse` (use HTTP, not `ws://`)
-   - **Auth** (if required): `cocos-copilot-dev-token` (or the value of `CMCP_AUTH_TOKEN`)
-4. Save; Cursor will connect to Cocos Copilot.
-5. In chat, you can ask the AI to use Cocos Copilot, e.g. “Get the current scene tree” or “Create a node named X under the root.”
+1. Enable the extension in Creator and confirm the **HTTP + MCP** startup message in the Console.
+2. **Cursor → Settings → MCP**: add a server with URL **`http://127.0.0.1:18888/mcp`** (HTTP Streamable MCP endpoint — use this path, not `ws://`).
+3. If port **18888** is taken, set **`CC_MCP_PORT`** (see below), restart Creator, and point Cursor at `http://127.0.0.1:<port>/mcp`.
+4. In chat, ask the model to use the Cocos tools (e.g. `query_tree`, `query_node_inspector`, `set_component_property`).
 
 ---
 
-## Available tools
+## HTTP reference (Command API)
 
-| Category | Tools |
-|----------|--------|
-| **Scene** | `scene_get_tree`, `scene_find_node`, `scene_create_node`, `scene_update_node`, `scene_delete_node` |
-| **Assets** | `asset_query`, `asset_import`, `asset_reimport`, `asset_open` |
-| **Script** | `script_generate_component` |
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/` or `/health` | Liveness; JSON includes `service`, `port` (listen port). |
+| `GET` | `/actions` | All actions + `payload_schema` + examples. |
+| `POST` | `/command` | Body: `{ "action": string, "payload"?: object }`. |
 
-Every request must include `authToken` (default: `cocos-copilot-dev-token`). Destructive actions (delete node, import/reimport, generate script) may require `confirmToken: "confirm-dangerous-op"` when confirmation is enabled.
+The server binds to **`127.0.0.1` only**. Port defaults to **18888**; set **`CC_MCP_PORT`** before starting Creator to change it. CORS headers are set for simple browser/tooling use.
+
+---
+
+## MCP tools
+
+- **One tool per action** — tool name equals `action` (e.g. `create_node`).
+- **Arguments** = that action’s `payload` fields (see `/actions` or Cursor’s tool schema).
+- **`execute_action`**: `{ "action": "…", "payload": { … } }` for older clients.
 
 ---
 
 ## Configuration
 
-Set these **before** starting Cocos Creator (e.g. in system env or a launcher script):
+Set **before** starting Cocos Creator if you need to change the MCP listen port:
 
 | Variable | Description |
 |----------|-------------|
-| `CMCP_PORT` | Port (default: `18888`) |
-| `CMCP_AUTH_TOKEN` | Auth token (default: `cocos-copilot-dev-token`) |
-| `CMCP_READONLY_MODE` | Set to `true` to disable all write operations |
-| `CMCP_HOST` | Bind address (default: `127.0.0.1`) |
+| `CC_MCP_PORT` | Listen port for **both** `POST /command`, `GET /actions`, and **`/mcp`** (default **`18888`**). Set before starting Creator. |
 
 ---
 
-## Menu
+## Extension menu
 
-After enabling the extension:
+(Labels come from `i18n`; keys in `package.json` → `contributions.menu`.)
 
-- **Output log** — print MCP status to Console
-- **Restart MCP** — restart the MCP server
-- **Show MCP Status** — show connection info
+- **Output log** — prints Command API and MCP URLs to the Console.
+- **Toggle Debug log** — extra logging for `set_component_property` low-level writes.
+- **Reload extension** — reminder to reload via Extension Manager after code changes.
 
 ---
 
 ## Security
 
-- Requests without a valid `authToken` are rejected.
-- When “confirm dangerous operations” is on, delete / import / reimport / script generation require the correct `confirmToken` to run.
+- The combined HTTP server listens on **`127.0.0.1` only** — it is not exposed on all interfaces by default.
+- The **Command API does not validate `authToken`**; treat the bridge as **trusted local automation**. Do not port-forward or expose this port to untrusted networks.
+- A separate legacy MCP implementation under `source/mcp/` (WebSocket / `CMCP_*` / `scene_*` tool names) is **not** wired into `main.ts`; ignore it unless you integrate it yourself.
 
 ---
 
 ## Docs
 
-- [Usage & verification (TESTING.md)](docs/TESTING.md) — build, connect, tool overview, config
+- [Usage & verification (TESTING.md)](docs/TESTING.md) — may lag the current bridge; prefer **`GET /actions`** for the live contract.
 - [Publish to Cocos Store (STORE.md)](docs/STORE.md) — packaging and store submission
 
 ---

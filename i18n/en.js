@@ -1,1 +1,1 @@
-"use strict";module.exports={description:"Cocos Copilot — MCP server for Cocos Creator (scene, asset, script tools)",show_log:"Output log"};
+"use strict";module.exports={description:"MCP Bridge: control Cocos scene and assets via HTTP for AI/tools",show_log:"Output log",toggle_debug:"Toggle Debug log",reload_extension:"Reload extension"};

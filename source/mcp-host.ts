@@ -1,0 +1,332 @@
+/**
+ * Single HTTP server in the extension process: Command API (/command, /actions, …) and MCP Streamable HTTP (/mcp) on one port.
+ * MCP tools forward to POST /command on the same host via fetch (no duplicated business logic).
+ *
+ * Load MCP SDK via absolute paths under node_modules/*.js (not bare require) to avoid Electron ESM / exports issues.
+ */
+import { randomUUID } from "crypto";
+import * as path from "path";
+import type { Server as HttpServer } from "http";
+import express from "express";
+import type { NextFunction, Request, Response } from "express";
+import { getActionsInfo } from "./actions-schema";
+import { InMemoryEventStore } from "./in-memory-event-store";
+import { dispatchPostCommand } from "./post-command";
+
+const mcpSdkRoot = path.join(
+  __dirname,
+  "..",
+  "node_modules",
+  "@modelcontextprotocol",
+  "sdk",
+);
+/* eslint-disable @typescript-eslint/no-var-requires */
+const sdkServer = require(path.join(mcpSdkRoot, "dist", "cjs", "server", "index.js"));
+const streamableHttp = require(path.join(
+  mcpSdkRoot,
+  "dist",
+  "cjs",
+  "server",
+  "streamableHttp.js",
+));
+const expressHelper = require(path.join(
+  mcpSdkRoot,
+  "dist",
+  "cjs",
+  "server",
+  "express.js",
+));
+const types = require(path.join(mcpSdkRoot, "dist", "cjs", "types.js"));
+/* eslint-enable @typescript-eslint/no-var-requires */
+
+const { Server } = sdkServer;
+const { StreamableHTTPServerTransport } = streamableHttp;
+const { createMcpExpressApp } = expressHelper;
+const { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } =
+  types;
+
+type McpServerInstance = InstanceType<typeof Server>;
+type StreamableTransport = InstanceType<typeof StreamableHTTPServerTransport>;
+
+type PayloadField = {
+  type: string;
+  required?: boolean;
+  description: string;
+};
+
+const sessionTransports: Record<string, StreamableTransport> = {};
+
+let mcpHttpServer: HttpServer | undefined;
+
+/** Map actions-schema payload fields to MCP JSON Schema (inputSchema). */
+function payloadFieldToProperty(field: PayloadField): Record<string, unknown> {
+  const desc = field.description;
+  const t = field.type.trim().toLowerCase();
+  const base = (extra: Record<string, unknown>) => ({ description: desc, ...extra });
+  if (t === "string") return base({ type: "string" });
+  if (t === "boolean") return base({ type: "boolean" });
+  if (t === "number") return base({ type: "number" });
+  if (t === "integer") return base({ type: "integer" });
+  if (t === "object") return base({ type: "object", additionalProperties: true });
+  if (t === "any") return { description: desc };
+  if (t === "array" || t.startsWith("array"))
+    return base({ type: "array", items: {} });
+  return {
+    description: `${desc} (declared type: ${field.type}; see GET /actions payload_schema)`,
+  };
+}
+
+function buildToolInputSchema(
+  payload_schema: Record<string, PayloadField>,
+): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const [key, field] of Object.entries(payload_schema)) {
+    properties[key] = payloadFieldToProperty(field);
+    if (field.required) required.push(key);
+  }
+  const schema: Record<string, unknown> = {
+    type: "object",
+    properties,
+  };
+  if (required.length) schema.required = required;
+  return schema;
+}
+
+function createBridgeMcpServer(commandBaseUrl: string): McpServerInstance {
+  const mcp = new Server(
+    { name: "cocos-mcp-bridge", version: "1.0.0" },
+    { capabilities: { tools: {} } },
+  );
+
+  mcp.setRequestHandler(ListToolsRequestSchema, async () => {
+    const info = getActionsInfo();
+    const tools = info.actions.map((a) => ({
+      name: a.name,
+      description: a.description,
+      inputSchema: buildToolInputSchema(
+        a.payload_schema as Record<string, PayloadField>,
+      ),
+    }));
+    tools.push({
+      name: "execute_action",
+      description:
+        "Legacy: pass action + payload in one call (same as POST /command). Prefer calling each action as its own tool.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string", description: "e.g. ping, query_tree" },
+          payload: {
+            type: "object",
+            additionalProperties: true,
+            description: "Optional",
+          },
+        },
+        required: ["action"],
+      },
+    });
+    return { tools };
+  });
+
+  mcp.setRequestHandler(
+    CallToolRequestSchema,
+    async (request: {
+      params: { name: string; arguments?: Record<string, unknown> };
+    }) => {
+      const toolName = request.params.name;
+      const args = request.params.arguments ?? {};
+
+      let action: string;
+      let payload: Record<string, unknown>;
+
+      if (toolName === "execute_action") {
+        const a = args as { action?: string; payload?: Record<string, unknown> };
+        action = String(a.action ?? "").trim();
+        payload = a.payload ?? {};
+        if (!action) throw new Error("execute_action: missing action");
+      } else {
+        const names = new Set(getActionsInfo().actions.map((x) => x.name));
+        if (!names.has(toolName)) {
+          throw new Error(`Unknown tool: ${toolName}`);
+        }
+        action = toolName;
+        payload = { ...args } as Record<string, unknown>;
+      }
+
+      const res = await fetch(`${commandBaseUrl}/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, payload }),
+      });
+      const text = await res.text();
+      return {
+        content: [{ type: "text" as const, text }],
+      };
+    },
+  );
+
+  return mcp;
+}
+
+function getMcpSessionHeader(req: Request): string | undefined {
+  const v = req.headers["mcp-session-id"];
+  if (Array.isArray(v)) {
+    return v[0];
+  }
+  return typeof v === "string" ? v : undefined;
+}
+
+/** Command API and MCP share one port (default 18888, env CC_MCP_PORT). */
+export async function startMcpHost(): Promise<void> {
+  if (mcpHttpServer) {
+    return;
+  }
+
+  const port = parseInt(process.env.CC_MCP_PORT || "18888", 10);
+  if (Number.isNaN(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid CC_MCP_PORT: ${process.env.CC_MCP_PORT}`);
+  }
+
+  const commandBaseUrl = `http://127.0.0.1:${port}`;
+
+  const app = createMcpExpressApp({ host: "127.0.0.1" });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") {
+      res.status(200).end();
+      return;
+    }
+    next();
+  });
+
+  app.get(["/", "/health"], (_req: Request, res: Response) => {
+    res.type("application/json").send(
+      JSON.stringify({
+        status: "ok",
+        service: "cocos-mcp-bridge",
+        port,
+      }),
+    );
+  });
+
+  app.get("/actions", (_req: Request, res: Response) => {
+    res.type("application/json").send(
+      JSON.stringify({ status: "success", ...getActionsInfo() }),
+    );
+  });
+
+  app.post(
+    "/command",
+    express.json({ limit: "50mb" }),
+    async (req: Request, res: Response) => {
+      res.setHeader("Content-Type", "application/json");
+      try {
+        const body =
+          req.body && typeof req.body === "object"
+            ? (req.body as Record<string, unknown>)
+            : {};
+        await dispatchPostCommand(res, body);
+      } catch (err) {
+        console.error("[MCP Bridge] /command unhandled error:", err);
+        if (!res.headersSent) {
+          res.status(500).json({
+            status: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    },
+  );
+
+  app.all("/mcp", async (req: Request, res: Response) => {
+    try {
+      const sessionId = getMcpSessionHeader(req);
+      let transport: StreamableTransport | undefined;
+
+      if (sessionId && sessionTransports[sessionId]) {
+        transport = sessionTransports[sessionId];
+      } else if (
+        !sessionId &&
+        req.method === "POST" &&
+        isInitializeRequest(req.body)
+      ) {
+        const eventStore = new InMemoryEventStore();
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          eventStore,
+          onsessioninitialized: (sid: string) => {
+            sessionTransports[sid] = transport!;
+          },
+        });
+        transport.onclose = () => {
+          const sid = transport!.sessionId;
+          if (sid && sessionTransports[sid]) {
+            delete sessionTransports[sid];
+          }
+        };
+        const mcpServer = createBridgeMcpServer(commandBaseUrl);
+        await mcpServer.connect(transport);
+      } else {
+        res.status(400).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32000,
+            message:
+              "Bad Request: need Mcp-Session-Id or POST initialize first (no session)",
+          },
+          id: null,
+        });
+        return;
+      }
+
+      await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error("[MCP Bridge] MCP /mcp error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Internal server error" },
+          id: null,
+        });
+      }
+    }
+  });
+
+  app.use((req: Request, res: Response) => {
+    res.status(404).type("application/json").send(
+      JSON.stringify({
+        status: "error",
+        message: `Not found: ${req.method} ${req.path}. Try GET /, /health, /actions, POST /command, or MCP POST /mcp (port ${port})`,
+      }),
+    );
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const srv = app.listen(port, "127.0.0.1", () => resolve());
+    mcpHttpServer = srv;
+    srv.on("error", reject);
+  });
+
+  console.log(
+    `[MCP Bridge] listening http://127.0.0.1:${port} — POST /command | GET /actions | MCP /mcp (set CC_MCP_PORT to change)`,
+  );
+}
+
+export async function stopMcpHost(): Promise<void> {
+  for (const sid of Object.keys(sessionTransports)) {
+    try {
+      await sessionTransports[sid]!.close();
+    } catch (_) {
+      /* ignore */
+    }
+    delete sessionTransports[sid];
+  }
+  if (mcpHttpServer) {
+    await new Promise<void>((resolve) => {
+      mcpHttpServer!.close(() => resolve());
+    });
+    mcpHttpServer = undefined;
+  }
+}

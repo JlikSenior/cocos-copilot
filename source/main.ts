@@ -1,36 +1,55 @@
-/**
- * Cocos Copilot extension entry: load/unload MCP host and menu message handlers.
- */
-import { startMcpHost, stopMcpHost, getMcpHostStatus } from './mcp/host';
-import { log } from './shared/logger';
+import { startMcpHost, stopMcpHost } from "./mcp-host";
+import { getBridgeDebug, setBridgeDebug } from "./bridge-state";
 
-export const methods: { [key: string]: (...args: any[]) => any } = {
-    showLog() {
-        const status = getMcpHostStatus();
-        log('info', 'MCP status', status);
-        console.log('[Cocos Copilot] MCP status', status);
-    },
+export { getActionsInfo } from "./actions-schema";
 
-    async restartMcp() {
-        stopMcpHost();
-        const status = await startMcpHost();
-        console.log('[Cocos Copilot] MCP restarted at ws://' + status.host + ':' + status.port + '/mcp');
-    },
-
-    showMcpStatus() {
-        const status = getMcpHostStatus();
-        console.log('[Cocos Copilot] MCP status', status);
-    },
-};
+/** Bump when releasing or verifying the running build; printed to the console. */
+const MCP_BRIDGE_BUILD = "20250321.2";
 
 export function load() {
-    startMcpHost().then((status) => {
-        console.log('[Cocos Copilot] MCP started at ws://' + status.host + ':' + status.port + '/mcp');
-    }).catch((err) => {
-        console.error('[Cocos Copilot] MCP start failed', err);
-    });
+  console.log("[MCP Bridge] loading...");
+  console.log(
+    "[MCP Bridge] build: " + MCP_BRIDGE_BUILD + " (reload extension if this looks stale)",
+  );
+
+  void startMcpHost().catch((err) => {
+    console.error("[MCP Bridge] failed to start HTTP + MCP:", err);
+  });
 }
 
 export function unload() {
-    stopMcpHost();
+  void stopMcpHost().finally(() => {
+    console.log("[MCP Bridge] HTTP server stopped");
+  });
 }
+
+/** Extension menu: print URLs (must be exported for Cocos message contributions). */
+function showLog() {
+  const p = process.env.CC_MCP_PORT || "18888";
+  console.log(
+    `[MCP Bridge] http://127.0.0.1:${p}\n` +
+      `  POST /command | GET /actions | GET /health\n` +
+      `  Cursor MCP: http://127.0.0.1:${p}/mcp (CC_MCP_PORT; restart Creator after change)`,
+  );
+}
+
+/** Toggle verbose logging for set_component_property writes. */
+function toggleDebug() {
+  setBridgeDebug(!getBridgeDebug());
+  console.log("[MCP Bridge] debug logs: " + (getBridgeDebug() ? "on" : "off"));
+}
+
+/** Hint to reload the extension from Extension Manager after code changes. */
+function reloadExtension() {
+  const msg =
+    "Reload this extension from menu Extension -> Extension Manager -> cocos-mcp-bridge.";
+  console.log("[MCP Bridge] " + msg);
+}
+
+/** Cocos requires these on the exported module for contributions.messages methods. */
+export const methods: { [key: string]: (...args: any[]) => any } = {
+  showLog,
+  toggleDebug,
+  reloadExtension,
+};
+export { showLog, toggleDebug, reloadExtension };
