@@ -101,12 +101,58 @@ npm run build
 
 ---
 
-## Cursor 配置
+## MCP 安装（Cursor）
 
-1. 在 Creator 中启用扩展，并在控制台确认 **HTTP + MCP** 启动日志。
-2. **Cursor → 设置 → MCP**：新增服务器，URL 填 **`http://127.0.0.1:18888/mcp`**（Streamable HTTP 的 MCP 端点，使用此路径，不要填 `ws://`）。
-3. 若 **18888** 被占用，设置 **`CC_MCP_PORT`**（见下文），重启 Creator，并将 Cursor 指向 `http://127.0.0.1:<端口>/mcp`。
-4. 在对话中让模型调用 Cocos 工具（例如 `query_tree`、`query_node_inspector`、`set_component_property`）。
+MCP 端点由 **Creator 内的扩展进程**提供（与 `POST /command` 同一 HTTP 服务），**不需要**再单独 `npx` 装一个 MCP 服务端。只要在 Cursor（或其它 MCP 客户端）里配置 **`http://127.0.0.1:<端口>/mcp`**，且 **Creator 已打开并启用扩展**即可。
+
+### 1. 前置条件
+
+1. 在 **Cocos Creator** 中打开游戏工程。
+2. 启用 **Cocos Copilot** / **cocos-mcp-bridge**（见上文 [安装](#安装)）。
+3. 在 **控制台** 确认出现桥接启动日志，例如：  
+   `[MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp …`  
+   若没有此行，说明扩展未成功启动，Cursor 无法连上 MCP。
+
+### 2. 在 Cursor 中注册 MCP
+
+**通过界面**
+
+1. 打开 **Cursor 设置** → **MCP**（部分版本在 **功能 → MCP**）。
+2. 新增 MCP 服务器，选择支持 **HTTP URL** 的方式（Streamable HTTP / URL 等，**不要**选仅支持 stdio 的 `command` 类型）。
+3. URL 填 **`http://127.0.0.1:18888/mcp`**。  
+   - 必须带 **`/mcp`** 路径。  
+   - **不要**填 `ws://`；本桥接在该路径上使用 HTTP Streamable MCP。
+
+**通过 `mcp.json`**
+
+直接编辑配置文件，在 `mcpServers` 下合并一项（具体路径以 Cursor 版本为准）：
+
+| 范围 | 常见路径 |
+|------|----------|
+| 全局 | Windows：`%USERPROFILE%\.cursor\mcp.json` · macOS / Linux：`~/.cursor/mcp.json` |
+| 仅当前工程 | `<工程根>/.cursor/mcp.json` |
+
+示例：
+
+```json
+{
+  "mcpServers": {
+    "cocos-copilot": {
+      "url": "http://127.0.0.1:18888/mcp"
+    }
+  }
+}
+```
+
+保存后若未生效，可重启 Cursor 或按界面提示重载 MCP。
+
+### 3. 自定义端口
+
+若 **18888** 被占用，在启动 Creator **前**设置 **`CC_MCP_PORT`**（见下文 [配置](#配置)），重启编辑器后，将 Cursor 中的 URL 改为 **`http://127.0.0.1:<CC_MCP_PORT>/mcp`**。
+
+### 4. 快速验证
+
+在对话中让模型调用 **`ping`** 或 **`query_tree`**。若看不到工具或连接失败，请确认 Creator 已打开、扩展已启用，且本机 **`127.0.0.1:<端口>`** 未被拦截。
 
 ---
 

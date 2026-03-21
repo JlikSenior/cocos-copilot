@@ -61,8 +61,7 @@ Full names, descriptions, and `payload_schema` are always available from **`GET 
 1. Open your project in Cocos Creator.
 2. **Extension Manager** → find **Cocos Copilot** → Install / Enable.
 3. In **Console**, expect a line similar to:  
-   `[MCP Bridge] 已启动 http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp …`  
-   (exact text may follow your locale / build.)
+   `[MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp …`
 
 ### From source / clone
 
@@ -101,12 +100,58 @@ After enabling, check the **Console** for the MCP Bridge startup line (default p
 
 ---
 
-## Cursor setup
+## MCP installation (Cursor)
 
-1. Enable the extension in Creator and confirm the **HTTP + MCP** startup message in the Console.
-2. **Cursor → Settings → MCP**: add a server with URL **`http://127.0.0.1:18888/mcp`** (HTTP Streamable MCP endpoint — use this path, not `ws://`).
-3. If port **18888** is taken, set **`CC_MCP_PORT`** (see below), restart Creator, and point Cursor at `http://127.0.0.1:<port>/mcp`.
-4. In chat, ask the model to use the Cocos tools (e.g. `query_tree`, `query_node_inspector`, `set_component_property`).
+The MCP endpoint is **served by the Creator extension** (same process as `POST /command`). There is no separate `npx` MCP server to install—only Cursor (or another MCP client) needs to be configured to talk to **`http://127.0.0.1:<port>/mcp`** while Creator is running.
+
+### 1. Prerequisites
+
+1. Open your game project in **Cocos Creator**.
+2. Enable **Cocos Copilot** / **cocos-mcp-bridge** (see [Install](#install) above).
+3. In **Console**, confirm the bridge line, e.g.  
+   `[MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp …`  
+   If it never appears, Cursor cannot connect until the extension starts successfully.
+
+### 2. Register the server in Cursor
+
+**From the UI**
+
+1. Open **Cursor Settings** → **MCP** (or **Features → MCP**, depending on your Cursor version).
+2. Add a new MCP server and pick the option that accepts an **HTTP URL** (Streamable HTTP / URL — not stdio-only `command` servers).
+3. Set the URL to **`http://127.0.0.1:18888/mcp`**.  
+   - Keep the **`/mcp`** path.  
+   - Do **not** use `ws://`; this bridge uses HTTP Streamable MCP on that path.
+
+**From `mcp.json`**
+
+Edit the MCP config and merge a server entry (paths may vary slightly by Cursor version):
+
+| Scope | Typical path |
+|-------|----------------|
+| All workspaces | Windows: `%USERPROFILE%\.cursor\mcp.json` · macOS / Linux: `~/.cursor/mcp.json` |
+| Current project only | `<project-root>/.cursor/mcp.json` |
+
+Example (add or merge under `mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "cocos-copilot": {
+      "url": "http://127.0.0.1:18888/mcp"
+    }
+  }
+}
+```
+
+Restart Cursor or reload MCP if the UI does not pick up the file immediately.
+
+### 3. Custom port
+
+If **18888** is in use, set **`CC_MCP_PORT`** **before** starting Creator (see [Configuration](#configuration)), restart the editor, then use **`http://127.0.0.1:<CC_MCP_PORT>/mcp`** in Cursor.
+
+### 4. Quick check
+
+In chat, ask the agent to call **`ping`** or **`query_tree`**. If tools are missing or the connection fails, confirm Creator is open, the extension is enabled, and nothing is blocking **`127.0.0.1:<port>`**.
 
 ---
 
