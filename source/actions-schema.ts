@@ -125,10 +125,16 @@ export function getActionsInfo(): {
       },
       {
         name: "add_component",
-        description: "Attach a component to a node",
+        description:
+          "Attach a component to a node. Engine: pass cc.* (e.g. cc.Sprite). Custom TS/JS: pass script asset uuid, project path (assets/.../Foo.ts or db://...), or a unique class/file basename matching Foo.ts / Foo.js under assets (bridge resolves to script uuid before create-component).",
         payload_schema: {
           uuid: { type: "string", required: true, description: "Target node UUID" },
-          componentName: { type: "string", required: true, description: "Engine component name, e.g. cc.Sprite" },
+          componentName: {
+            type: "string",
+            required: true,
+            description:
+              "cc.* for built-ins; or script uuid; or assets/.../MyScript.ts; or unique MyScript matching a single MyScript.ts/.js (ambiguous basenames return an error listing paths)",
+          },
         },
         example_request: { action: "add_component", payload: { uuid: "<uuid>", componentName: "cc.Sprite" } },
       },
@@ -496,7 +502,8 @@ export function getActionsInfo(): {
       },
       {
         name: "save_asset",
-        description: "Overwrite an asset file on disk with new text content",
+        description:
+          "Overwrite an asset file on disk with new text content. On success, .prefab/.scene targets may include serialization_warning: hand-written JSON risks MissingScript for custom scripts—prefer add_component and property tools or Creator.",
         payload_schema: {
           uuid: {
             type: "string",

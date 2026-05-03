@@ -39,7 +39,7 @@ flowchart LR
 |------|------------------------|
 | **场景** | `query_tree`、`query_node`、`create_node`、`delete_node`、`duplicate_node`、`set_parent`、`set_node_order`、`move_node_order`、`select_node`、`clear_selection`、`open_scene`、`query_scenes`、`clear_scene`、`undo`、`redo` |
 | **属性** | `query_node_inspector`、`query_node_info`、`update_node`、`update_node_properties`、`set_component_property`、`set_asset_reference`、`query_property_asset_options`、`widget_set_full_stretch` |
-| **组件** | `add_component`、`instantiate_prefab`、`create_prefab` |
+| **组件** | `add_component`（引擎 `cc.*`、脚本路径 / uuid / 唯一 `Foo.ts` 短名）、`instantiate_prefab`、`create_prefab` |
 | **资源** | `query_assets`、`query_asset_info`、`refresh_assets`、`reimport_asset`、`create_asset`、`delete_asset`、`copy_asset`、`move_asset`、`open_asset`、`save_asset`、`clear_asset`、`query_asset_dependencies`、`query_asset_users` |
 | **项目** | `query_project_config`、`set_project_config`、`save_project`、`build_project` |
 | **编辑器** | `ping`、`get_console_logs`、`clear_console` / `clear_console_logs` |

@@ -482,6 +482,118 @@ export async function resolveAssetPathToUuid(
   throw new Error(`Could not resolve asset uuid; tried: ${candidates.slice(0, 5).join(", ")} and query-assets`);
 }
 
+/**
+ * True when `s` is likely a Cocos script (or any) asset UUID, not a short TS class name like `PokerBlock`.
+ * Avoids treating bare identifiers as UUIDs (isValidUuid is intentionally permissive).
+ */
+export function looksLikeScriptAssetUuid(s: string): boolean {
+  const t = s.trim();
+  if (t.length < 20) return false;
+  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(t)) return true;
+  if (/^[0-9a-fA-F]{32}$/i.test(t) && t.length === 32) return true;
+  if (t.length <= 128 && /[0-9]/.test(t) && /^[0-9a-zA-Z+/=_-]+$/.test(t)) return true;
+  return false;
+}
+
+/**
+ * Resolve `add_component` / scene `create-component` payload: engine `cc.*`, script path, script asset uuid,
+ * or a unique script basename (matches `Foo.ts` / `Foo.js` under assets).
+ */
+export async function resolveComponentForAddComponent(input: string): Promise<{
+  component: string;
+  resolvedFrom: "engine" | "script_path" | "script_uuid" | "script_classname";
+}> {
+  const raw = String(input ?? "").trim();
+  if (!raw) throw new Error("component name is empty");
+  if (/^cc\./i.test(raw)) {
+    return { component: raw, resolvedFrom: "engine" };
+  }
+
+  const pathLike =
+    /[\\/]/.test(raw) ||
+    /^db:\/\//i.test(raw) ||
+    /\.(ts|js)$/i.test(raw);
+  if (pathLike) {
+    const uuid = await resolveAssetPathToUuid(raw);
+    return { component: uuid, resolvedFrom: "script_path" };
+  }
+
+  if (looksLikeScriptAssetUuid(raw)) {
+    return { component: raw.trim(), resolvedFrom: "script_uuid" };
+  }
+
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(raw)) {
+    const sym = raw;
+    let list: unknown[] = [];
+    try {
+      list = (await Editor.Message.request("asset-db", "query-assets", {
+        extname: [".ts", ".js"],
+        pattern: `**/${sym}.ts`,
+      })) as unknown[];
+    } catch {
+      list = [];
+    }
+    if (!Array.isArray(list)) list = [];
+    if (list.length > 80) list = list.slice(0, 80);
+    if (list.length === 0) {
+      try {
+        list = (await Editor.Message.request("asset-db", "query-assets", {
+          extname: [".ts", ".js"],
+          pattern: `**/${sym}.js`,
+        })) as unknown[];
+      } catch {
+        list = [];
+      }
+    }
+    if (!Array.isArray(list)) list = [];
+    if (list.length > 80) list = list.slice(0, 80);
+    if (list.length === 0) {
+      try {
+        const big = (await Editor.Message.request("asset-db", "query-assets", {
+          extname: [".ts", ".js"],
+        })) as unknown[];
+        if (Array.isArray(big) && big.length) {
+          const endsTs = `/${sym}.ts`.toLowerCase();
+          const endsJs = `/${sym}.js`.toLowerCase();
+          list = big
+            .filter((item) => {
+              const row = item as { path?: string; url?: string };
+              const p = String(row.path ?? row.url ?? "").replace(/\\/g, "/");
+              const pl = p.toLowerCase();
+              return pl.endsWith(endsTs) || pl.endsWith(endsJs);
+            })
+            .slice(0, 120);
+        }
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new Error(`Could not resolve script "${raw}": ${msg}`);
+      }
+    }
+    if (list.length > 1) {
+      const paths = (list as { path?: string; url?: string }[])
+        .map((item) => String(item.path ?? item.url ?? "").replace(/\\/g, "/"))
+        .filter(Boolean)
+        .slice(0, 15);
+      throw new Error(
+        `Ambiguous script "${sym}": ${list.length} files match basename. Pass full path (e.g. assets/scripts/${sym}.ts) or script asset uuid from query_assets. Sample: ${paths.join("; ")}`,
+      );
+    }
+    if (list.length === 1) {
+      const row = list[0] as { uuid?: string; value?: { uuid?: string } };
+      const uuid = row.uuid ?? row.value?.uuid;
+      if (!uuid) throw new Error(`Script row for ${sym} has no uuid`);
+      return { component: String(uuid).trim(), resolvedFrom: "script_classname" };
+    }
+    throw new Error(
+      `No script "${raw}" found (expected assets/**/${raw}.ts or .js). Use full path or script asset uuid from query_assets.`,
+    );
+  }
+
+  throw new Error(
+    `Unknown componentName "${raw}". Use engine name (cc.Sprite), assets/.../Foo.ts, script asset uuid, or unique basename Foo matching Foo.ts.`,
+  );
+}
+
 const COMPONENT_ALIASES: Record<string, string[]> = {
   "label": ["label", "richview", "cc.label", "cc.richview"],
   "cc.label": ["label", "richview", "cc.label", "cc.richview"],

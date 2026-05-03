@@ -39,7 +39,7 @@ Entry point: `source/main.ts` (`load` / `unload`). HTTP + MCP wiring: `source/mc
 |------|------------------------------------------|
 | **Scene** | `query_tree`, `query_node`, `create_node`, `delete_node`, `duplicate_node`, `set_parent`, `set_node_order`, `move_node_order`, `select_node`, `clear_selection`, `open_scene`, `query_scenes`, `clear_scene`, `undo`, `redo` |
 | **Properties** | `query_node_inspector`, `query_node_info`, `update_node`, `update_node_properties`, `set_component_property`, `set_asset_reference`, `query_property_asset_options`, `widget_set_full_stretch` |
-| **Components** | `add_component`, `instantiate_prefab`, `create_prefab` |
+| **Components** | `add_component` (engine `cc.*`, script path / uuid / unique `Foo.ts` basename), `instantiate_prefab`, `create_prefab` |
 | **Assets** | `query_assets`, `query_asset_info`, `refresh_assets`, `reimport_asset`, `create_asset`, `delete_asset`, `copy_asset`, `move_asset`, `open_asset`, `save_asset`, `clear_asset`, `query_asset_dependencies`, `query_asset_users` |
 | **Project** | `query_project_config`, `set_project_config`, `save_project`, `build_project` |
 | **Editor** | `ping`, `get_console_logs`, `clear_console` / `clear_console_logs` |

@@ -19,6 +19,7 @@ import {
   toAssetDbUrlIfPathLike,
   queryEditorContextMcp,
   resolveAssetLocationForMcp,
+  resolveComponentForAddComponent,
 } from "./utils";
 
 let mcpBridgeVersionCache: string | undefined;
@@ -488,7 +489,8 @@ export async function dispatchPostCommand(
               const { uuid, componentName } = payload;
               if (!uuid || !componentName) throw new Error("Missing uuid or componentName");
               const nodeUuid = String(uuid).trim();
-              const compName = String(componentName).trim();
+              const rawName = String(componentName).trim();
+              const { component: compName, resolvedFrom } = await resolveComponentForAddComponent(rawName);
               if (compName === "cc.Graphics") {
                 const dump = await Editor.Message.request("scene", "query-node", nodeUuid) as any;
                 const rawComps = dump?.__comps__;
@@ -520,8 +522,20 @@ export async function dispatchPostCommand(
                 uuid: nodeUuid,
                 component: compName,
               });
+              notifySceneNodeChanged(nodeUuid);
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", message: `Component [${compName}] added` }));
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  message: `Component [${compName}] added`,
+                  create_component_arg: compName,
+                  ...(resolvedFrom !== "engine" && rawName !== compName
+                    ? { resolved_from: resolvedFrom, component_input: rawName }
+                    : resolvedFrom !== "engine"
+                      ? { resolved_from: resolvedFrom }
+                      : {}),
+                }),
+              );
             } catch (err: any) {
               const msg = err?.message || "";
               if (/ctor\s+with\s+name\s+.*is\s+not\s+child\s+class\s+of\s+Component/i.test(msg) || /not\s+child\s+class\s+of\s+Component/i.test(msg)) {
@@ -1578,8 +1592,31 @@ export async function dispatchPostCommand(
               if (payload.content === undefined) throw new Error("Missing content");
               const content = typeof payload.content === "string" ? payload.content : JSON.stringify(payload.content);
               const result = await Editor.Message.request("asset-db", "save-asset", id, content);
+              let serialization_warning: string | undefined;
+              try {
+                const info = (await Editor.Message.request("asset-db", "query-asset-info", id)) as {
+                  path?: string;
+                  url?: string;
+                } | null;
+                const pathStr = String(info?.path ?? info?.url ?? id)
+                  .replace(/\\/g, "/")
+                  .toLowerCase();
+                if (pathStr.endsWith(".prefab") || pathStr.endsWith(".scene")) {
+                  serialization_warning =
+                    "Manual JSON on .prefab/.scene can yield MissingScript for custom components. Prefer add_component (script path / uuid / unique Foo.ts basename), set_component_property / query_node_inspector, or apply changes in Creator.";
+                }
+              } catch {
+                /* optional hint only */
+              }
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", message: "Asset saved", asset: result }));
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  message: "Asset saved",
+                  asset: result,
+                  ...(serialization_warning ? { serialization_warning } : {}),
+                }),
+              );
             } catch (err: any) {
               sendErrorRes(res, `save_asset failed: ${err.message}`);
             }
