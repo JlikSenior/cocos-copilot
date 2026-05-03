@@ -1,6 +1,8 @@
+import { readFileSync } from "fs";
+import * as path from "path";
 import type { Response } from "express";
-import { getActionsInfo } from "./actions-schema";
 import { getBridgeDebug } from "./bridge-state";
+import { buildSpriteFrameAnimationClipJson } from "./sprite-frame-anim";
 import {
   notifySceneNodeChanged,
   resolveComponentPropertyPath,
@@ -13,13 +15,132 @@ import {
   toCocosDumpType,
   getCompType,
   flattenConfigValue,
+  toAssetDbUrl,
+  toAssetDbUrlIfPathLike,
+  queryEditorContextMcp,
+  resolveAssetLocationForMcp,
 } from "./utils";
 
-export function sendErrorRes(res: Response, message: string, code = 500): void {
+let mcpBridgeVersionCache: string | undefined;
+function getMcpBridgeVersion(): string {
+  if (mcpBridgeVersionCache) return mcpBridgeVersionCache;
+  try {
+    const pkgPath = path.join(__dirname, "..", "package.json");
+    mcpBridgeVersionCache = JSON.parse(readFileSync(pkgPath, "utf8")).version as string;
+  } catch {
+    mcpBridgeVersionCache = "unknown";
+  }
+  return mcpBridgeVersionCache;
+}
+
+/** Prefab asset uuid from prefabUuid / prefabPath / assetPath (not the generic `uuid` key — avoids clashing with node ids). */
+async function resolvePrefabAssetInput(payload: Record<string, any>): Promise<string> {
+  const u = payload.prefabUuid ?? payload.prefab_uuid ?? payload.assetUuid ?? payload.prefabAssetUuid;
+  const p = payload.prefabPath ?? payload.prefab_path ?? payload.assetPath;
+  if (u != null && String(u).trim()) return String(u).trim();
+  if (p != null && String(p).trim()) return resolveAssetPathToUuid(String(p).trim());
+  throw new Error(
+    "Missing prefab asset: pass prefabUuid or prefabPath / assetPath (e.g. assets/prefabs/Hero.prefab)",
+  );
+}
+
+async function assertLooksLikePrefabAsset(uuid: string): Promise<void> {
+  try {
+    const info = (await Editor.Message.request("asset-db", "query-asset-info", uuid)) as Record<string, unknown> | null;
+    if (!info || typeof info !== "object") return;
+    const t = String((info as any).type ?? (info as any).ctor ?? (info as any).__type__ ?? "").trim();
+    if (t && !/prefab/i.test(t)) {
+      throw new Error(
+        "Resolved asset is not a Prefab. Use query_assets with extname [\".prefab\"] or pass a .prefab path.",
+      );
+    }
+  } catch (e: any) {
+    if (e?.message?.includes("not a Prefab")) throw e;
+  }
+}
+
+/** Try Creator editor create-node option shapes for “drop prefab in hierarchy”. */
+async function instantiatePrefabRootNode(prefabUuid: string, parent?: string): Promise<{ nodeUuid: string; strategy: string }> {
+  const p = parent?.trim() || undefined;
+  const strategies: Array<{ name: string; opts: Record<string, unknown> }> = [
+    { name: "assetUuid", opts: { parent: p, assetUuid: prefabUuid } },
+    { name: "prefab", opts: { parent: p, prefab: prefabUuid } },
+    { name: "prefabUuid", opts: { parent: p, prefabUuid: prefabUuid } },
+    { name: "type_uuid_legacy", opts: { parent: p, type: prefabUuid } },
+  ];
+  let lastErr = "";
+  for (const { name, opts } of strategies) {
+    try {
+      const id = (await Editor.Message.request("scene", "create-node", opts)) as unknown;
+      if (typeof id === "string" && id.length > 8) return { nodeUuid: id, strategy: name };
+    } catch (e: any) {
+      lastErr = e?.message || String(e);
+    }
+  }
+  throw new Error(
+    lastErr
+      ? `Editor rejected all prefab create-node strategies: ${lastErr}`
+      : "Editor rejected all prefab create-node strategies",
+  );
+}
+
+function nodeDumpLooksPrefabLinked(dump: any): boolean {
+  if (!dump || typeof dump !== "object") return false;
+  const v = dump.value !== undefined && typeof dump.value === "object" ? dump.value : dump;
+  for (const k of ["_prefab", "prefab", "__prefab__"]) {
+    const x = (dump as any)[k] ?? (v as any)[k];
+    if (x != null && typeof x === "object") return true;
+  }
+  const ch = dump.children;
+  return Array.isArray(ch) && ch.length > 0;
+}
+
+/** Fallback when create-node did not expand the template — link PrefabInfo on root. */
+async function trySetNodePrefabInfo(nodeUuid: string, prefabUuid: string): Promise<boolean> {
+  const attempts: Array<{ path: string; dump: { type: string; value: unknown } }> = [
+    { path: "prefab", dump: { type: "cc.PrefabInfo", value: { __uuid__: prefabUuid } } },
+    {
+      path: "_prefab",
+      dump: {
+        type: "cc.PrefabInfo",
+        value: {
+          __uuid__: prefabUuid,
+          fileId: "",
+          instance: null,
+          targetOverrides: null,
+          nestedPrefabInstanceRoots: null,
+        },
+      },
+    },
+  ];
+  for (const { path, dump } of attempts) {
+    try {
+      const ok = await Editor.Message.request("scene", "set-property", {
+        uuid: nodeUuid,
+        path,
+        dump: dump as any,
+        record: true,
+      });
+      if (ok === true) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+/**
+ * JSON error for POST /command. Default HTTP 200 so MCP `fetch` always returns a body
+ * models can parse; use non-200 only for invalid request envelope (e.g. unknown action).
+ */
+export function sendErrorRes(
+  res: Response,
+  message: string,
+  code: number = 200,
+  extras?: Record<string, unknown>,
+): void {
   console.error("[MCP Bridge Error] " + message);
   res.setHeader("Content-Type", "application/json");
   res.writeHead(code);
-  res.end(JSON.stringify({ status: "error", message }));
+  res.end(JSON.stringify({ status: "error", message, ...extras }));
 }
 
 export async function dispatchPostCommand(
@@ -40,17 +161,83 @@ export async function dispatchPostCommand(
           }
           console.log("[MCP Bridge] Command: " + action + " | Payload: " + JSON.stringify(payload));
 
-          // --- List all action metadata (same as GET /actions)---
-          if (action === "list_actions") {
-            res.writeHead(200);
-            res.end(JSON.stringify({ status: "success", ...getActionsInfo() }));
-            return;
-          }
-
           // --- ping ---
           if (action === "ping") {
             res.writeHead(200);
-            res.end(JSON.stringify({ status: "success", message: "Cocos Editor OK" }));
+            res.end(
+              JSON.stringify({
+                status: "success",
+                message: "Cocos Editor OK",
+                editorVersion: Editor.App.version,
+                bridgeVersion: getMcpBridgeVersion(),
+              }),
+            );
+            return;
+          }
+
+          // --- Read-only editor context (project path, scene root, selection) ---
+          if (action === "query_editor_context") {
+            try {
+              const context = await queryEditorContextMcp(getMcpBridgeVersion());
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", ...context }));
+            } catch (err: any) {
+              sendErrorRes(res, `query_editor_context failed: ${err.message}`);
+            }
+            return;
+          }
+
+          // --- Read-only uuid ↔ db url ↔ fs path (asset-db) ---
+          if (action === "resolve_asset_location") {
+            try {
+              const out = await resolveAssetLocationForMcp({
+                uuid: payload.uuid,
+                url: payload.url,
+                path: payload.path,
+              });
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", asset: out }));
+            } catch (err: any) {
+              sendErrorRes(res, `resolve_asset_location failed: ${err.message}`);
+            }
+            return;
+          }
+
+          // --- Console errors only (structured) ---
+          if (action === "get_console_error_summary") {
+            try {
+              let list = Editor.Logger.query();
+              const since = typeof payload.since === "number" ? payload.since : undefined;
+              if (since !== undefined) {
+                list = list.filter((e: { time: number }) => e.time > since);
+              }
+              list = list.filter((e: { type: string }) => e.type === "error");
+              const total = list.length;
+              const defaultLimit = 50;
+              const lim =
+                typeof payload.limit === "number" && payload.limit > 0
+                  ? Math.min(Math.floor(payload.limit), 500)
+                  : defaultLimit;
+              const slice = list.slice(-lim);
+              const includeStack = payload.includeStack === true;
+              const errors = slice.map((e: { time: number; type: string; message: string; stack?: string }) => ({
+                time: e.time,
+                type: e.type,
+                message: e.message,
+                ...(includeStack && e.stack ? { stack: e.stack } : {}),
+              }));
+              res.writeHead(200);
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  errors,
+                  count: errors.length,
+                  totalErrorsMatching: total,
+                }),
+              );
+            } catch (err: any) {
+              sendErrorRes(res, `get_console_error_summary failed: ${err.message}`);
+            }
             return;
           }
 
@@ -137,6 +324,7 @@ export async function dispatchPostCommand(
                       res.writeHead(200);
                       res.end(JSON.stringify({
                         status: "error",
+                        action: "update_node",
                         message: e.message || "SpriteFrame resolve failed",
                         set_status: "failed",
                         reason: "resource_not_found_or_invalid",
@@ -160,9 +348,11 @@ export async function dispatchPostCommand(
                 res.writeHead(200);
                 res.end(JSON.stringify({
                   status: "error",
+                  action: "update_node",
                   message: `Property [${pathStr}] rejected by engine; check type (${dumpType}) or value`,
                   set_status: "failed",
                   reason: "engine_rejected",
+                  hint: "Use query_node_inspector for exact path and dump types.",
                 }));
                 return;
               }
@@ -173,6 +363,7 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "error",
+                action: "update_node",
                 message: `update_node failed: ${err.message}`,
                 set_status: "failed",
                 reason: err.message && /\u4e0d\u5b58\u5728|undefined|width/.test(err.message) ? "resource_not_found_or_invalid" : "engine_error",
@@ -268,15 +459,21 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: failed.length === 0 ? "success" : "error",
+                action: "update_node_properties",
                 message: failed.length === 0 ? `Updated ${updated.length} properties` : `Updated ${updated.length} properties, ${failed.length} failed`,
                 set_status: setStatus,
                 updated,
                 failed: failed.length ? failed : undefined,
+                hint:
+                  failed.length > 0
+                    ? "Inspect failed[].reason; fix paths/types with query_node_inspector, then retry failed keys only."
+                    : undefined,
               }));
             } catch (err: any) {
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "error",
+                action: "update_node_properties",
                 message: `update_node_properties failed: ${err.message}`,
                 set_status: "failed",
                 reason: "validation_or_internal_error",
@@ -299,6 +496,23 @@ export async function dispatchPostCommand(
                 const hasSprite = compsArr.some((c: any) => String(getCompType(c)).toLowerCase().includes("sprite"));
                 if (hasSprite) {
                   sendErrorRes(res, "Node already has cc.Sprite; only one renderer per node. Remove Sprite before adding Graphics.", 400);
+                  return;
+                }
+              }
+              if (compName.toLowerCase() === "cc.uitransform") {
+                const dump = await Editor.Message.request("scene", "query-node", nodeUuid) as any;
+                const rawComps = dump?.__comps__;
+                const compsArr = Array.isArray(rawComps) ? rawComps : (rawComps && typeof rawComps === "object" ? Object.keys(rawComps).filter((k: string) => /^\d+$/.test(k)).sort((a, b) => parseInt(a, 10) - parseInt(b, 10)).map((k: string) => (rawComps as any)[k]) : []);
+                const hasUi = compsArr.some((c: any) => String(getCompType(c)).toLowerCase().includes("uitransform"));
+                if (hasUi) {
+                  res.writeHead(200);
+                  res.end(
+                    JSON.stringify({
+                      status: "success",
+                      message: "Node already has cc.UITransform (Creator adds it on new UI nodes); skipped",
+                      skipped: true,
+                    }),
+                  );
                   return;
                 }
               }
@@ -602,7 +816,15 @@ export async function dispatchPostCommand(
                 const t = getCompType(comps[i]);
                 if (/widget|uiwidget/i.test(t)) { widgetIdx = i; break; }
               }
-              if (widgetIdx < 0) throw new Error("No cc.Widget on node");
+              if (widgetIdx < 0) {
+                sendErrorRes(res, "widget_set_full_stretch failed: No cc.Widget on node", 200, {
+                  action: "widget_set_full_stretch",
+                  reason: "precondition_missing",
+                  set_status: "failed",
+                  hint: 'Add cc.Widget first: add_component with componentName "cc.Widget", then call widget_set_full_stretch again.',
+                });
+                return;
+              }
               const base = `components/${widgetIdx}/__value__`;
               const left = typeof payload.left === "number" ? payload.left : 0;
               const right = typeof payload.right === "number" ? payload.right : 0;
@@ -625,15 +847,33 @@ export async function dispatchPostCommand(
                 ["isStretchHeight", "cc.Boolean", true],
               ];
               let allOk = true;
+              const failedProps: string[] = [];
               for (const [name, typ, val] of props) {
                 const ok = await setOne(name, typ, val);
-                if (!ok) allOk = false;
+                if (!ok) {
+                  allOk = false;
+                  failedProps.push(name);
+                }
               }
               notifySceneNodeChanged(nodeUuid);
+              if (!allOk) {
+                sendErrorRes(res, `widget_set_full_stretch failed: engine rejected one or more Widget properties (${failedProps.join(", ")})`, 200, {
+                  action: "widget_set_full_stretch",
+                  reason: "engine_rejected",
+                  set_status: "failed",
+                  failed_props: failedProps,
+                  hint: "Use query_node_inspector to confirm Widget paths; try set_component_property per field or add_component cc.Widget on a UI node.",
+                });
+                return;
+              }
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", message: allOk ? "Widget set to full stretch with margins" : "Widget partially set", set: props.length }));
+              res.end(JSON.stringify({ status: "success", message: "Widget set to full stretch with margins", set: props.length }));
             } catch (err: any) {
-              sendErrorRes(res, `widget_set_full_stretch failed: ${err.message}`);
+              sendErrorRes(res, `widget_set_full_stretch failed: ${err.message}`, 200, {
+                action: "widget_set_full_stretch",
+                reason: "engine_error",
+                set_status: "failed",
+              });
             }
             return;
           }
@@ -719,7 +959,7 @@ export async function dispatchPostCommand(
               res.end(JSON.stringify({
                 status: "success",
                 propertyType: dumpType,
-                hint: "Use assetPath or assetIndex (0-based) when setting",
+                hint: "Use assetUuid / { __uuid__ } from query_assets or assetIndex (0-based) from this list when setting",
                 options: optionsList,
                 count: optionsList.length,
               }));
@@ -748,6 +988,11 @@ export async function dispatchPostCommand(
               const assetUuidStr = payload.assetUuid != null ? String(payload.assetUuid).trim() : "";
               const assetPathStr = payload.assetPath != null ? String(payload.assetPath).trim() : "";
               const assetIndexNum = typeof payload.assetIndex === "number" ? payload.assetIndex : undefined;
+              if (assetPathStr) {
+                throw new Error(
+                  "assetPath is not supported for set_asset_reference; use assetUuid, assetRef/assetRefJson, or assetIndex from query_property_asset_options",
+                );
+              }
               if (!nodeUuid || !propPath) throw new Error("Missing uuid or path");
               let dumpValue: { uuid: string; __uuid__: string; [k: string]: any };
               if (assetRef !== null && ("__uuid__" in assetRef || "uuid" in assetRef)) {
@@ -755,9 +1000,6 @@ export async function dispatchPostCommand(
                 dumpValue = { ...assetRef, uuid, __uuid__: uuid };
               } else if (assetUuidStr) {
                 const uuid = parseAndValidateUuid(assetUuidStr, "assetUuid");
-                dumpValue = { uuid, __uuid__: uuid };
-              } else if (assetPathStr) {
-                const uuid = await resolveAssetPathToUuid(assetPathStr);
                 dumpValue = { uuid, __uuid__: uuid };
               } else if (assetIndexNum !== undefined) {
                 const nodeDump = await Editor.Message.request("scene", "query-node", nodeUuid) as any;
@@ -777,7 +1019,7 @@ export async function dispatchPostCommand(
                 const uuid = await resolveAssetPathToUuid(assetIndexNum, { optionsList });
                 dumpValue = { uuid, __uuid__: uuid };
               } else {
-                throw new Error("Provide one of assetRef, assetRefJson, assetUuid, assetPath, assetIndex");
+                throw new Error("Provide one of assetRef, assetRefJson, assetUuid, or assetIndex");
               }
               if (propPath.toLowerCase().includes("spriteframe") && !dumpValue.__uuid__.includes("@")) {
                 try {
@@ -787,6 +1029,7 @@ export async function dispatchPostCommand(
                   res.writeHead(200);
                   res.end(JSON.stringify({
                     status: "error",
+                    action: "set_asset_reference",
                     message: e.message || "SpriteFrame resolve failed",
                     set_status: "failed",
                     reason: "resource_not_found_or_invalid",
@@ -837,6 +1080,7 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "error",
+                action: "set_asset_reference",
                 message: `set_asset_reference failed: ${err.message}`,
                 set_status: "failed",
                 reason: /\u4e0d\u5b58\u5728|undefined|width|resource/.test(String(err.message)) ? "resource_not_found_or_invalid" : "engine_error",
@@ -869,6 +1113,11 @@ export async function dispatchPostCommand(
               const explicitType = payload.type != null ? String(payload.type).trim() : undefined;
               const assetPathStr = payload.assetPath != null ? String(payload.assetPath).trim() : "";
               const assetIndexNum = typeof payload.assetIndex === "number" ? payload.assetIndex : undefined;
+              if (assetPathStr) {
+                throw new Error(
+                  "assetPath is not supported for set_component_property; use value or valueJson with a UUID / { __uuid__ }, or assetIndex from query_property_asset_options",
+                );
+              }
               if (!nodeUuid) throw new Error("Missing uuid (nodeUuid/nodeId)");
               if (property === "") throw new Error("Missing property (e.g. spriteFrame, color)");
               if (component === undefined) throw new Error("Missing component (index or type e.g. cc.Sprite)");
@@ -880,32 +1129,24 @@ export async function dispatchPostCommand(
                 const compSummary = compList.map((c: any, i: number) => `${i}:${getCompType(c) || "?"}`).join(", ") || "none";
                 throw new Error(`No component/property: component=${component}, property=${property}. Components: ${compSummary}. Use component index or add_component first.`);
               }
-              // Resolve asset from assetPath/assetIndex when value omitted
-              const assetHint = `For ${property} pass one of: 1) value as asset uuid string (from query_assets / query_property_asset_options); 2) assetIndex into options list; 3) assetPath such as assets/textures/x.png or db://assets/...`;
+              // Resolve asset from assetIndex when value omitted (project file paths are not supported)
+              const assetHint = `For ${property} pass value or valueJson as asset uuid string or { __uuid__ } (from query_assets), or assetIndex into query_property_asset_options list`;
               const targetDumpType = explicitType || resolved.dumpType || "cc.Asset";
-              if (value === undefined && (assetPathStr || assetIndexNum !== undefined)) {
+              if (value === undefined && assetIndexNum !== undefined) {
                 const treatAsAsset = resolved.isAsset || /spriteframe|sprite_frame|texture|image|prefab|clip|font|material|atlas/i.test(property);
                 if (treatAsAsset) {
-                  if (assetPathStr) {
-                    try {
-                      value = await resolveAssetPathToUuid(assetPathStr, { assetType: targetDumpType });
-                    } catch (e: any) {
-                      throw new Error(`assetPath could not resolve to uuid: "${assetPathStr}". ${e.message || ""}. ${assetHint}`);
-                    }
-                  } else {
-                    const queryOpts = getAssetQueryOptionsByDumpType(resolved.dumpType || "cc.Asset");
-                    let list = await Editor.Message.request("asset-db", "query-assets", queryOpts) as any[];
-                    if (!Array.isArray(list)) list = [];
-                    const optionsList = list.map((item: any) => ({ uuid: item.uuid ?? item.value?.uuid, path: item.path ?? item.url }));
-                    try {
-                      value = await resolveAssetPathToUuid(assetIndexNum!, { optionsList, assetType: targetDumpType });
-                    } catch (e: any) {
-                      throw new Error(`assetIndex ${assetIndexNum} invalid. ${e.message || ""}. ${assetHint}`);
-                    }
+                  const queryOpts = getAssetQueryOptionsByDumpType(resolved.dumpType || "cc.Asset");
+                  let list = await Editor.Message.request("asset-db", "query-assets", queryOpts) as any[];
+                  if (!Array.isArray(list)) list = [];
+                  const optionsList = list.map((item: any) => ({ uuid: item.uuid ?? item.value?.uuid, path: item.path ?? item.url }));
+                  try {
+                    value = await resolveAssetPathToUuid(assetIndexNum!, { optionsList, assetType: targetDumpType });
+                  } catch (e: any) {
+                    throw new Error(`assetIndex ${assetIndexNum} invalid. ${e.message || ""}. ${assetHint}`);
                   }
                 }
               }
-              if (value === undefined) throw new Error(`Missing value, valueJson, assetPath, or assetIndex. ${assetHint}`);
+              if (value === undefined) throw new Error(`Missing value, valueJson, or assetIndex. ${assetHint}`);
               const comp = nodeDump?.__comps__?.[resolved.index];
               const compType = getCompType(comp || null);
               const isWidgetAlign = /widget|uiwidget/i.test(String(compType)) && /^isAlign$/i.test(String(property).trim());
@@ -933,6 +1174,7 @@ export async function dispatchPostCommand(
                       res.writeHead(200);
                       res.end(JSON.stringify({
                         status: "error",
+                        action: "set_component_property",
                         message: e.message || "SpriteFrame resolve failed",
                         set_status: "failed",
                         reason: "resource_not_found_or_invalid",
@@ -1016,9 +1258,11 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "error",
+                action: "set_component_property",
                 message: `set_component_property failed: ${err.message}`,
                 set_status: "failed",
                 reason: /\u4e0d\u5b58\u5728|undefined|width|resource/.test(String(err.message)) ? "resource_not_found_or_invalid" : "engine_error",
+                hint: "Use query_node_inspector / query_property_asset_options; ensure component exists (add_component if needed).",
               }));
             }
             return;
@@ -1063,7 +1307,7 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "success",
-                message: entries.length > 1 ? `Project config updated (${entries.length}  keys)` : "Project config updated",
+                message: entries.length > 1 ? `Project config updated (${entries.length} keys)` : "Project config updated",
                 paths: results,
               }));
             } catch (err: any) {
@@ -1073,42 +1317,73 @@ export async function dispatchPostCommand(
           }
 
           // --- Save scene (snapshot then save)---
+          // Never call save-scene with no path: that opens a native Save-As dialog and blocks automation.
           if (action === "save_project") {
             try {
               try {
                 await Editor.Message.request("scene", "snapshot");
               } catch (_) {}
-              let savePath: string | undefined = undefined;
+
+              let savePathRel: string;
+              let usedDefaultPath = false;
+
               if (payload.path && typeof payload.path === "string") {
-                const p = payload.path.trim();
-                savePath = p.endsWith(".scene") ? p : p + ".scene";
+                const p = payload.path.trim().replace(/\\/g, "/");
+                let sp = p.endsWith(".scene") ? p : `${p}.scene`;
+                if (!sp.startsWith("db://") && !sp.startsWith("assets/")) {
+                  sp = `assets/scenes/${sp.replace(/^\/+/, "")}`;
+                }
+                savePathRel = sp;
               } else if (payload.name && typeof payload.name === "string") {
                 const name = (payload.name as string).trim().replace(/\.scene$/i, "");
-                savePath = `assets/scenes/${name}.scene`;
+                savePathRel = `assets/scenes/${name}.scene`;
+              } else {
+                savePathRel = "assets/scenes/main.scene";
+                usedDefaultPath = true;
               }
+
+              const dbUrl = savePathRel.startsWith("db://") ? savePathRel : toAssetDbUrl(savePathRel);
+
               let result: string | undefined;
-              if (savePath) {
+              try {
+                result = await (Editor.Message.request as (...args: unknown[]) => Promise<string | undefined>)(
+                  "scene", "save-scene", false, dbUrl,
+                );
+              } catch (_) {
                 try {
                   result = await (Editor.Message.request as (...args: unknown[]) => Promise<string | undefined>)(
-                    "scene", "save-scene", false, savePath
+                    "scene", "save-scene", dbUrl,
                   );
                 } catch (_) {
-                  result = await (Editor.Message.request as (...args: unknown[]) => Promise<string | undefined>)(
-                    "scene", "save-scene", savePath
-                  );
+                  try {
+                    result = await (Editor.Message.request as (...args: unknown[]) => Promise<string | undefined>)(
+                      "scene", "save-scene", false, savePathRel,
+                    );
+                  } catch (_) {
+                    result = await (Editor.Message.request as (...args: unknown[]) => Promise<string | undefined>)(
+                      "scene", "save-scene", savePathRel,
+                    );
+                  }
                 }
-                if (result === undefined) result = savePath;
-              } else {
-                result = await Editor.Message.request("scene", "save-scene") as string | undefined;
               }
+              if (result === undefined) result = dbUrl;
+
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "success",
-                message: savePath != null ? `Scene saved to ${savePath}` : "Scene saved",
-                path: result ?? savePath ?? undefined,
+                message: usedDefaultPath
+                  ? `Scene saved to ${dbUrl} (no name/path given; default for headless/MCP — pass name or path to choose another file)`
+                  : `Scene saved to ${dbUrl}`,
+                path: result ?? dbUrl,
+                save_url: dbUrl,
+                ...(usedDefaultPath ? { used_default_path: true } : {}),
               }));
             } catch (err: any) {
-              sendErrorRes(res, `save_project failed: ${err.message}`);
+              sendErrorRes(res, `save_project failed: ${err.message}`, 200, {
+                action: "save_project",
+                set_status: "failed",
+                hint: "Pass path (e.g. assets/scenes/My.scene) or name (saved as assets/scenes/<name>.scene). Ensure folder assets/scenes exists or create it via create_asset.",
+              });
             }
             return;
           }
@@ -1194,9 +1469,10 @@ export async function dispatchPostCommand(
               const path = payload.path != null ? String(payload.path).trim() : "";
               const content = payload.content != null ? (typeof payload.content === "string" ? payload.content : JSON.stringify(payload.content)) : "";
               if (!path) throw new Error("Missing path");
+              const dbUrl = toAssetDbUrl(path);
               const opts = { overwrite: !!payload.overwrite, rename: !!payload.rename };
               const result = await Editor.Message.request(
-                "asset-db", "create-asset", path, content, opts
+                "asset-db", "create-asset", dbUrl, content, opts
               );
               res.writeHead(200);
               res.end(JSON.stringify({ status: "success", message: "Asset created", asset: result }));
@@ -1211,7 +1487,8 @@ export async function dispatchPostCommand(
             try {
               const id = payload.uuid != null ? String(payload.uuid).trim() : (payload.path != null ? String(payload.path).trim() : "");
               if (!id) throw new Error("Missing uuid or path");
-              const result = await Editor.Message.request("asset-db", "delete-asset", id);
+              const ref = toAssetDbUrlIfPathLike(id);
+              const result = await Editor.Message.request("asset-db", "delete-asset", ref);
               res.writeHead(200);
               res.end(JSON.stringify({ status: "success", message: "Asset deleted", asset: result }));
             } catch (err: any) {
@@ -1227,7 +1504,13 @@ export async function dispatchPostCommand(
               const dest = payload.dest != null ? String(payload.dest).trim() : "";
               if (!src || !dest) throw new Error("Missing src or dest");
               const opts = { overwrite: !!payload.overwrite, rename: !!payload.rename };
-              const result = await Editor.Message.request("asset-db", "copy-asset", src, dest, opts);
+              const result = await Editor.Message.request(
+                "asset-db",
+                "copy-asset",
+                toAssetDbUrlIfPathLike(src),
+                toAssetDbUrlIfPathLike(dest),
+                opts,
+              );
               res.writeHead(200);
               res.end(JSON.stringify({ status: "success", message: "Asset copied", asset: result }));
             } catch (err: any) {
@@ -1243,7 +1526,13 @@ export async function dispatchPostCommand(
               const dest = payload.dest != null ? String(payload.dest).trim() : "";
               if (!src || !dest) throw new Error("Missing src or dest");
               const opts = { overwrite: !!payload.overwrite, rename: !!payload.rename };
-              const result = await Editor.Message.request("asset-db", "move-asset", src, dest, opts);
+              const result = await Editor.Message.request(
+                "asset-db",
+                "move-asset",
+                toAssetDbUrlIfPathLike(src),
+                toAssetDbUrlIfPathLike(dest),
+                opts,
+              );
               res.writeHead(200);
               res.end(JSON.stringify({ status: "success", message: "Asset moved", asset: result }));
             } catch (err: any) {
@@ -1257,7 +1546,8 @@ export async function dispatchPostCommand(
             try {
               const id = payload.uuid != null ? String(payload.uuid).trim() : (payload.path != null ? String(payload.path).trim() : "");
               if (!id) throw new Error("Missing uuid or path");
-              const result = await Editor.Message.request("asset-db", "query-asset-info", id);
+              const ref = toAssetDbUrlIfPathLike(id);
+              const result = await Editor.Message.request("asset-db", "query-asset-info", ref);
               res.writeHead(200);
               res.end(JSON.stringify({ status: "success", asset: result }));
             } catch (err: any) {
@@ -1369,31 +1659,70 @@ export async function dispatchPostCommand(
           // --- Instantiate prefab ---
           if (action === "instantiate_prefab") {
             try {
-              const prefabUuid = payload.prefabUuid != null ? String(payload.prefabUuid).trim() : "";
               const parent = payload.parent != null ? String(payload.parent).trim() : undefined;
-              if (!prefabUuid) throw new Error("Missing prefabUuid");
-              
-              const options: any = { 
-                parent: parent || undefined,
-                type: prefabUuid
-              };
-              
-              const nodeUuid = await Editor.Message.request("scene", "create-node", options);
-              
-              try {
-                  await Editor.Message.request("scene", "set-property", {
-                    uuid: nodeUuid,
-                    path: "prefab",
-                    dump: { type: "cc.PrefabInfo", value: { __uuid__: prefabUuid } },
-                    record: true
-                  });
-              } catch(e) { /* ignore if engine handled prefab */ }
+              const prefabUuid = await resolvePrefabAssetInput(payload);
+              await assertLooksLikePrefabAsset(prefabUuid);
+
+              const { nodeUuid, strategy } = await instantiatePrefabRootNode(prefabUuid, parent);
+
+              let linkedOk = nodeDumpLooksPrefabLinked(
+                (await Editor.Message.request("scene", "query-node", nodeUuid)) as any,
+              );
+              if (!linkedOk) {
+                linkedOk = await trySetNodePrefabInfo(nodeUuid, prefabUuid);
+              }
+
+              const nodeName = payload.name != null ? String(payload.name).trim() : "";
+              if (nodeName) {
+                await Editor.Message.request("scene", "set-property", {
+                  uuid: nodeUuid,
+                  path: "name",
+                  dump: { type: "string", value: nodeName },
+                  record: true,
+                });
+              }
+
+              const pos = payload.position ?? payload.worldPosition;
+              if (pos && typeof pos === "object" && "x" in pos && "y" in pos) {
+                const pv = pos as Record<string, unknown>;
+                const z = typeof pv.z === "number" ? pv.z : 0;
+                await Editor.Message.request("scene", "set-property", {
+                  uuid: nodeUuid,
+                  path: "position",
+                  dump: {
+                    type: "cc.Vec3",
+                    value: { x: Number(pv.x) || 0, y: Number(pv.y) || 0, z },
+                  },
+                  record: true,
+                });
+              }
 
               notifySceneNodeChanged(nodeUuid);
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", uuid: nodeUuid, message: "Prefab instantiated" }));
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  uuid: nodeUuid,
+                  prefabUuid,
+                  instantiate_strategy: strategy,
+                  prefab_link_ok: linkedOk,
+                  message: linkedOk
+                    ? "Prefab instantiated"
+                    : "Prefab root node created but prefab link was not verified; use query_node_inspector on the new uuid",
+                  ...(linkedOk
+                    ? {}
+                    : {
+                        warning:
+                          "If the hierarchy is empty, your Creator version may need a different create-node API; try dragging the prefab once in the editor to confirm it works.",
+                      }),
+                }),
+              );
             } catch (err: any) {
-              sendErrorRes(res, `instantiate_prefab failed: ${err.message}`);
+              sendErrorRes(res, `instantiate_prefab failed: ${err.message}`, 200, {
+                action: "instantiate_prefab",
+                set_status: "failed",
+                hint: "Pass prefabUuid or prefabPath (assets/.../X.prefab). Parent must be a valid node uuid or omit for root.",
+              });
             }
             return;
           }
@@ -1414,28 +1743,252 @@ export async function dispatchPostCommand(
           // --- Create prefab from node ---
           if (action === "create_prefab") {
             try {
-              const nodeUuid = payload.uuid != null ? String(payload.uuid).trim() : "";
-              const savePath = payload.path != null ? String(payload.path).trim() : "";
-              
-              if (!nodeUuid || !savePath) {
-                throw new Error("Missing uuid or path");
+              const nodeUuid =
+                payload.uuid != null
+                  ? String(payload.uuid).trim()
+                  : payload.nodeUuid != null
+                    ? String(payload.nodeUuid).trim()
+                    : payload.node_uuid != null
+                      ? String(payload.node_uuid).trim()
+                      : "";
+              let savePath = payload.path != null ? String(payload.path).trim() : "";
+
+              if (!savePath) {
+                throw new Error("Missing path");
+              }
+              if (!nodeUuid) {
+                throw new Error("Missing source node: pass uuid or nodeUuid (from query_tree / query_node)");
               }
 
-              let dbUrl = savePath.startsWith("db://") ? savePath : `db://${savePath.replace(/^assets\/?/, "assets/")}`;
-              if (!dbUrl.endsWith(".prefab")) {
-                dbUrl += ".prefab";
+              savePath = savePath.replace(/\\/g, "/");
+              if (!savePath.endsWith(".prefab")) {
+                savePath += ".prefab";
               }
 
-              const assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, dbUrl);
+              const dbUrl = savePath.startsWith("db://") ? savePath : toAssetDbUrl(savePath);
+
+              let assetInfo: unknown;
+              try {
+                assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, dbUrl);
+              } catch (errDb: any) {
+                try {
+                  assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, savePath);
+                } catch {
+                  throw errDb;
+                }
+              }
+
+              try {
+                const folder = dbUrl.replace(/\/[^/]+$/, "");
+                if (folder.startsWith("db://") && folder.length > "db://x".length) {
+                  await Editor.Message.request("asset-db", "refresh-asset", folder);
+                }
+              } catch (_) {}
 
               res.writeHead(200);
-              res.end(JSON.stringify({ 
-                status: "success", 
-                message: `Prefab created: ${dbUrl}`,
-                asset: assetInfo 
-              }));
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  message: `Prefab created: ${dbUrl}`,
+                  path: dbUrl,
+                  asset: assetInfo,
+                  hint: "Call save_project so the scene and new .prefab stay on disk.",
+                }),
+              );
             } catch (err: any) {
-              sendErrorRes(res, `create_prefab failed: ${err.message}`);
+              sendErrorRes(res, `create_prefab failed: ${err.message}`, 200, {
+                action: "create_prefab",
+                set_status: "failed",
+                hint: "Use a scene node uuid (query_tree). Path must be under assets/, e.g. assets/prefabs/My.prefab (saved as db://…).",
+              });
+            }
+            return;
+          }
+
+          // --- 2D sprite frame animation (.anim) ---
+          if (action === "create_sprite_frame_animation") {
+            try {
+              const framesRaw = payload.frames;
+              if (!Array.isArray(framesRaw) || framesRaw.length === 0) {
+                throw new Error("Missing or empty frames array (paths or SpriteFrame uuids)");
+              }
+              let outPath = payload.path != null ? String(payload.path).trim() : "";
+              if (!outPath) throw new Error("Missing path for .anim asset (e.g. assets/animations/run.anim)");
+              outPath = outPath.replace(/\\/g, "/");
+              if (!outPath.endsWith(".anim")) outPath += ".anim";
+
+              const fps =
+                typeof payload.fps === "number" && Number.isFinite(payload.fps)
+                  ? Math.min(120, Math.max(0.1, payload.fps))
+                  : 12;
+              const wrapMode = payload.wrapMode === "normal" ? "normal" : "loop";
+              const spriteNodePath =
+                payload.spriteNodePath != null
+                  ? String(payload.spriteNodePath).trim()
+                  : payload.spriteChildPath != null
+                    ? String(payload.spriteChildPath).trim()
+                    : "";
+
+              const clipName =
+                payload.clipName != null && String(payload.clipName).trim()
+                  ? String(payload.clipName).trim()
+                  : outPath.replace(/^.*\//, "").replace(/\.anim$/i, "") || "sprite_anim";
+
+              const frameUuids: string[] = [];
+              for (let i = 0; i < framesRaw.length; i++) {
+                const entry = framesRaw[i];
+                const s = entry != null ? String(entry).trim() : "";
+                if (!s) throw new Error(`frames[${i}] is empty`);
+                if (s.includes("/") || s.startsWith("assets/") || s.startsWith("db://")) {
+                  frameUuids.push(
+                    await resolveAssetPathToUuid(s, { assetType: "cc.SpriteFrame" }),
+                  );
+                } else {
+                  try {
+                    frameUuids.push(s.includes("@") ? s : await resolveSpriteFrameUuid(s));
+                  } catch {
+                    frameUuids.push(s);
+                  }
+                }
+              }
+
+              const animJson = buildSpriteFrameAnimationClipJson({
+                clipName,
+                frameUuids,
+                fps,
+                wrapMode,
+                spriteNodePath: spriteNodePath || undefined,
+              });
+
+              const dbUrl = toAssetDbUrl(outPath);
+              const opts = { overwrite: !!payload.overwrite, rename: !!payload.rename };
+              const created = await Editor.Message.request(
+                "asset-db",
+                "create-asset",
+                dbUrl,
+                animJson,
+                opts,
+              );
+
+              const clipUuid =
+                (created as any)?.uuid ??
+                (created as any)?.value?.uuid ??
+                (typeof created === "string" ? created : undefined);
+
+              if (clipUuid) {
+                try {
+                  await Editor.Message.request("asset-db", "reimport-asset", String(clipUuid).trim());
+                } catch (_) {
+                  /* reimport is best-effort; clip may still parse on refresh */
+                }
+              }
+
+              try {
+                const folder = dbUrl.replace(/\/[^/]+$/, "");
+                if (folder.startsWith("db://") && folder.length > "db://x".length) {
+                  await Editor.Message.request("asset-db", "refresh-asset", folder);
+                }
+              } catch (_) {}
+
+              const wireUuid =
+                payload.nodeUuid != null
+                  ? String(payload.nodeUuid).trim()
+                  : payload.uuid != null
+                    ? String(payload.uuid).trim()
+                    : "";
+              let wireResult: { ok: boolean; message: string } | undefined;
+              if (wireUuid && clipUuid) {
+                const playOn = payload.playOnLoad !== false;
+                const compsArray = (d: any): any[] => {
+                  let comps = d?.__comps__;
+                  if (!comps) return [];
+                  if (Array.isArray(comps)) return comps;
+                  return Object.keys(comps)
+                    .filter((k) => /^\d+$/.test(k))
+                    .map((k) => parseInt(k, 10))
+                    .sort((a, b) => a - b)
+                    .map((k) => (comps as any)[String(k)]);
+                };
+                let dump = (await Editor.Message.request("scene", "query-node", wireUuid)) as any;
+                let comps = compsArray(dump);
+                let animIdx = comps.findIndex((c) => getCompType(c) === "cc.Animation");
+                if (animIdx < 0) {
+                  await Editor.Message.request("scene", "create-component", {
+                    uuid: wireUuid,
+                    component: "cc.Animation",
+                  });
+                  dump = (await Editor.Message.request("scene", "query-node", wireUuid)) as any;
+                  comps = compsArray(dump);
+                  animIdx = comps.findIndex((c) => getCompType(c) === "cc.Animation");
+                }
+                if (animIdx < 0) {
+                  wireResult = { ok: false, message: "cc.Animation missing after create-component" };
+                } else {
+                  const clipDump = {
+                    type: "cc.AnimationClip",
+                    value: { uuid: clipUuid, __uuid__: clipUuid },
+                  };
+                  const pathsTry = [
+                    `components/${animIdx}/__value__/defaultClip`,
+                    `__comps__.${animIdx}.value.defaultClip`,
+                    `__comps__.${animIdx}.defaultClip`,
+                  ];
+                  let setOk = false;
+                  for (const pth of pathsTry) {
+                    const ok = await Editor.Message.request("scene", "set-property", {
+                      uuid: wireUuid,
+                      path: pth,
+                      dump: clipDump as any,
+                      record: true,
+                    });
+                    if (ok === true) {
+                      setOk = true;
+                      break;
+                    }
+                  }
+                  if (!setOk) {
+                    wireResult = { ok: false, message: "Could not set Animation.defaultClip" };
+                  } else {
+                    if (playOn) {
+                      for (const pth of [
+                        `components/${animIdx}/__value__/playOnLoad`,
+                        `__comps__.${animIdx}.value.playOnLoad`,
+                      ]) {
+                        await Editor.Message.request("scene", "set-property", {
+                          uuid: wireUuid,
+                          path: pth,
+                          dump: { type: "cc.Boolean", value: true },
+                          record: true,
+                        });
+                      }
+                    }
+                    notifySceneNodeChanged(wireUuid);
+                    wireResult = { ok: true, message: "Animation.defaultClip set" };
+                  }
+                }
+              }
+
+              res.writeHead(200);
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  message: `Sprite frame animation written to ${dbUrl}`,
+                  path: dbUrl,
+                  clip_uuid: clipUuid,
+                  frames: frameUuids.length,
+                  fps,
+                  wrapMode,
+                  ...(wireResult ? { wire: wireResult } : {}),
+                  hint:
+                    "Node must have cc.Sprite (same node or spriteNodePath). If wire failed, add cc.Animation and assign defaultClip manually. Call save_project to persist.",
+                }),
+              );
+            } catch (err: any) {
+              sendErrorRes(res, `create_sprite_frame_animation failed: ${err.message}`, 200, {
+                action: "create_sprite_frame_animation",
+                set_status: "failed",
+                hint: "frames: project paths to images/SpriteFrames or SpriteFrame uuids; path: assets/.../name.anim; optional nodeUuid + same node as Sprite for auto Animation.defaultClip.",
+              });
             }
             return;
           }

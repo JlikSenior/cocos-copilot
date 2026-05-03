@@ -10,7 +10,6 @@ const root = path.join(__dirname, "..");
 
 const pairs = [
   ["请传 action 与 payload；GET /actions 查看可用指令", "Pass action and payload; see GET /actions for available commands"],
-  ["获取全部 action 元信息（与 GET /actions 一致，便于在 command 通道内获取）", "List all action metadata (same as GET /actions)"],
   ["万能修改器：使用 query_node_inspector 返回的绝对原生 path 直接写入，禁止替换 . 为 /", "Universal property writer: use native paths from query_node_inspector; do not replace dots with slashes"],
   ["选中节点（Inspector 显示并可编辑）", "Select node(s) for Inspector"],
   ["全属性批量设置：path 原样传给 set-property，使用与 update_node 相同的智能类型推断", "Batch set-property calls with same type inference as update_node"],
@@ -27,7 +26,7 @@ const pairs = [
   ["打开场景", "Open scene"],
   ["查询场景列表", "List scenes"],
   ["获取某资源引用属性的可选列表（等同 Inspector「更多」里的列表）", "List valid assets for a resource property"],
-  ["设置组件资源引用（支持 uuid/assetPath/assetIndex，由 Bridge 解析后交给 Cocos set-property）", "Set asset reference on component property"],
+  ["设置组件资源引用（支持 uuid/assetRef/assetIndex，由 Bridge 解析后交给 Cocos set-property；不支持项目资源路径 assetPath）", "Set asset reference on component property (uuid/ref/index only; no project assetPath)"],
   ["按组件类型/索引设置组件属性（自动解析 path，适合贴图等）", "Set component property by index or type"],
   ["读取项目设置", "Read project config"],
   ["写入项目设置（支持 path 为复合路径且 value 为对象：展平为叶子 path 逐条 set-config）", "Write project config (flatten nested objects)"],
@@ -92,7 +91,7 @@ const pairs = [
   ["收到 AI 指令:", "Command:"],
   ["原生路径最优先！", "prefer native path"],
   ["已经是原生路径或其他", "native or other path format"],
-  ["当未传 value 但传了 assetPath/assetIndex 时，按资源解析（不依赖 resolved.isAsset，避免 Cocos 3.x dump 结构差异导致静默失败）", "Resolve asset from assetPath/assetIndex when value omitted"],
+  ["当未传 value 但传了 assetIndex 时，按 query_property_asset_options 列表解析资源", "Resolve asset from assetIndex when value omitted"],
   ["忽略兜底报错，如果自带引擎已处理好", "ignore if engine handled prefab"],
 ];
 
@@ -153,7 +152,7 @@ const postExtras = [
   ["缺少 uuids", "Missing uuids"],
   ["缺少场景 uuid", "Missing scene uuid"],
   ["缺少 uuid 或 property", "Missing uuid or property"],
-  ["缺少 assetRef/assetRefJson/assetUuid/assetPath/assetIndex 之一", "Provide one of assetRef, assetRefJson, assetUuid, assetPath, assetIndex"],
+  ["缺少 assetRef/assetRefJson/assetUuid/assetIndex 之一", "Provide one of assetRef, assetRefJson, assetUuid, or assetIndex"],
   ["缺少 uuid（或 nodeUuid/nodeId）", "Missing uuid (nodeUuid/nodeId)"],
   ["缺少 property（或 prop，如 spriteFrame、color）", "Missing property (e.g. spriteFrame, color)"],
   ["缺少 component（组件索引 0,1,2 或类型名如 cc.Sprite）", "Missing component (index or type e.g. cc.Sprite)"],
@@ -183,7 +182,7 @@ const postExtras = [
   ["。当前节点组件列表：", ". Components: "],
   ["。可只传 property 尝试按属性名匹配。", ". Try property name only."],
   ["。可改用 component 为索引（如 0、1）或先 add_component 挂载对应组件。", ". Use component index or add_component first."],
-  ["设置时可用 assetPath 传 path 或 assetIndex 传 index（0 起）", "Use assetPath or assetIndex (0-based) when setting"],
+  ["设置时可用 uuid / { __uuid__ } 或 assetIndex（0 起）", "Use assetUuid / { __uuid__ } or assetIndex (0-based) when setting"],
   ["assetRefJson 解析后须为含 __uuid__ 的对象", "assetRefJson must parse to object with __uuid__"],
   ["assetRefJson 解析失败:", "assetRefJson parse failed:"],
   [

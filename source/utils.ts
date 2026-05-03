@@ -121,6 +121,27 @@ export function isValidUuid(s: string): boolean {
   return false;
 }
 
+/**
+ * Normalize a project-relative asset path to a Cocos asset-db URL (`db://assets/...`).
+ * Accepts `db://...`, `assets/foo`, or `foo` (treated as under `assets/`).
+ */
+export function toAssetDbUrl(path: string): string {
+  const p = path.trim().replace(/\\/g, "/");
+  if (!p) return p;
+  if (p.startsWith("db://")) return p;
+  const noLeading = p.replace(/^\/+/, "");
+  if (noLeading.startsWith("assets/")) return `db://${noLeading}`;
+  return `db://assets/${noLeading}`;
+}
+
+/** If `s` looks like a filesystem path, normalize with `toAssetDbUrl`; otherwise return trimmed (e.g. uuid). */
+export function toAssetDbUrlIfPathLike(s: string): string {
+  const t = s.trim().replace(/\\/g, "/");
+  if (!t || t.startsWith("db://")) return t || s.trim();
+  if (t.includes("/") || /^assets\//i.test(t)) return toAssetDbUrl(t);
+  return t;
+}
+
 /** Find resource property by name across all components when component is omitted. */
 export function resolveComponentPropertyPathByPropertyOnly(
   nodeDump: any,
@@ -159,6 +180,123 @@ export function resolveComponentPropertyPathByPropertyOnly(
     }
   }
   return null;
+}
+
+/** Read serialized IProperty `.value` if present; otherwise return the node as-is. */
+export function readPropDump(p: unknown): unknown {
+  if (p != null && typeof p === "object" && "value" in (p as object)) return (p as { value: unknown }).value;
+  return p;
+}
+
+/** Read-only: project path, editor version, scene dirty/root, hierarchy selection. */
+export async function queryEditorContextMcp(mcpBridgeVersion: string): Promise<{
+  project: { path: string; name: string; uuid: string; tmpDir: string };
+  editor: { version: string; mcpBridgeVersion: string };
+  scene: { dirty: boolean; rootNodeUuid?: string; rootName?: string };
+  selection: { nodeUuids: string[] };
+}> {
+  const project = {
+    path: Editor.Project.path,
+    name: Editor.Project.name,
+    uuid: Editor.Project.uuid,
+    tmpDir: Editor.Project.tmpDir,
+  };
+  const editor = { version: Editor.App.version, mcpBridgeVersion };
+  let dirty = false;
+  try {
+    dirty = (await Editor.Message.request("scene", "query-dirty")) === true;
+  } catch (_) {}
+  let rootNodeUuid: string | undefined;
+  let rootName: string | undefined;
+  try {
+    const tree = (await Editor.Message.request("scene", "query-node-tree")) as unknown;
+    if (tree && typeof tree === "object") {
+      const t = tree as Record<string, unknown>;
+      const u = readPropDump(t.uuid);
+      const n = readPropDump(t.name);
+      if (typeof u === "string") rootNodeUuid = u;
+      if (typeof n === "string") rootName = n;
+    }
+  } catch (_) {}
+  let nodeUuids: string[] = [];
+  try {
+    nodeUuids = Editor.Selection.getSelected("node") || [];
+  } catch (_) {}
+  return {
+    project,
+    editor,
+    scene: { dirty, rootNodeUuid, rootName },
+    selection: { nodeUuids },
+  };
+}
+
+export type AssetLocationResult = {
+  uuid: string;
+  url: string | null;
+  fsPath: string | null;
+  displayName?: string;
+  type?: string;
+};
+
+/**
+ * Read-only uuid ↔ db url ↔ filesystem path via asset-db (for automation; not for set_component_property).
+ * Pass exactly one of uuid, url, or path.
+ */
+export async function resolveAssetLocationForMcp(payload: {
+  uuid?: string;
+  url?: string;
+  path?: string;
+}): Promise<AssetLocationResult> {
+  const uuidIn = payload.uuid != null ? String(payload.uuid).trim() : "";
+  const urlIn = payload.url != null ? String(payload.url).trim() : "";
+  const pathIn = payload.path != null ? String(payload.path).trim() : "";
+  const n = [uuidIn, urlIn, pathIn].filter(Boolean).length;
+  if (n !== 1) throw new Error("Provide exactly one of uuid, url, or path");
+
+  let uuid = "";
+  if (uuidIn) {
+    uuid = parseAndValidateUuid(uuidIn, "uuid");
+  } else if (urlIn) {
+    const dbUrl = urlIn.startsWith("db://") ? urlIn : toAssetDbUrl(urlIn);
+    const resolved = (await Editor.Message.request("asset-db", "query-uuid", dbUrl)) as string | null;
+    if (!resolved) throw new Error(`Could not resolve uuid from url: ${urlIn}`);
+    uuid = String(resolved).trim();
+  } else {
+    const dbUrl = toAssetDbUrlIfPathLike(pathIn);
+    let resolved = (await Editor.Message.request("asset-db", "query-uuid", dbUrl)) as string | null;
+    if (!resolved) resolved = (await Editor.Message.request("asset-db", "query-uuid", pathIn)) as string | null;
+    if (!resolved) throw new Error(`Could not resolve uuid from path: ${pathIn}`);
+    uuid = String(resolved).trim();
+  }
+
+  let url: string | null = null;
+  let fsPath: string | null = null;
+  try {
+    url = (await Editor.Message.request("asset-db", "query-url", uuid)) as string | null;
+  } catch (_) {
+    url = null;
+  }
+  try {
+    fsPath = (await Editor.Message.request("asset-db", "query-path", uuid)) as string | null;
+  } catch (_) {
+    fsPath = null;
+  }
+  let displayName: string | undefined;
+  let type: string | undefined;
+  try {
+    const info = (await Editor.Message.request("asset-db", "query-asset-info", uuid)) as Record<string, unknown> | null;
+    if (info) {
+      type = info.type != null ? String(info.type) : undefined;
+      const p = info.path != null ? String(info.path) : info.url != null ? String(info.url) : "";
+      displayName =
+        info.displayName != null
+          ? String(info.displayName)
+          : p
+            ? p.replace(/^.*[/\\]/, "")
+            : undefined;
+    }
+  } catch (_) {}
+  return { uuid, url, fsPath, displayName, type };
 }
 
 /** Parse uuid from string or { uuid } / { __uuid__ }; throws if invalid. Empty clears ref. */
@@ -255,18 +393,38 @@ export async function resolveAssetPathToUuid(
     }
     return mainUuid;
   }
-  const path = String(pathOrIndex).trim();
-  if (!path) throw new Error("assetPath is empty");
-  const candidates: string[] = [path];
-  if (!path.startsWith("assets/") && !path.startsWith("db://")) candidates.push("assets/" + path);
-  if (!path.startsWith("db://")) candidates.push("db://assets/" + path.replace(/^assets\/?/, ""));
-  const base = path.replace(/^assets\/?/, "").replace(/^db:\/\/assets\/?/, "");
+  const pathRaw = String(pathOrIndex).trim();
+  if (!pathRaw) throw new Error("assetPath is empty");
+  const path = pathRaw.replace(/\\/g, "/");
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  const addCandidate = (s: string) => {
+    const t = s.trim().replace(/\\/g, "/");
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    candidates.push(t);
+  };
+
+  addCandidate(path);
+  if (path.startsWith("db://")) {
+    const rest = path.slice("db://".length).replace(/^\/+/, "");
+    addCandidate(rest);
+    addCandidate(toAssetDbUrl(rest));
+  } else {
+    addCandidate(toAssetDbUrl(path));
+    if (!/^assets\//i.test(path)) {
+      addCandidate("assets/" + path.replace(/^\/+/, ""));
+    }
+  }
+
+  const base = path.replace(/^db:\/\/assets\/?/i, "").replace(/^assets\/?/i, "");
   if (!/\.(png|jpg|jpeg|webp|prefab|scene|mtl|effect|atlas|json|ttf|otf|mp3|wav|ogg)$/i.test(path)) {
-    candidates.push(path + ".png");
-    candidates.push("assets/" + path + ".png");
-    candidates.push(base + ".png");
-    candidates.push("assets/" + base + ".png");
-    candidates.push("db://assets/" + base + ".png");
+    addCandidate(path + ".png");
+    addCandidate(base + ".png");
+    addCandidate("assets/" + base + ".png");
+    addCandidate("db://assets/" + base + ".png");
+    addCandidate(toAssetDbUrl(base + ".png"));
   }
   for (const p of candidates) {
     try {

@@ -20,172 +20,206 @@ export function getActionsInfo(): {
   return {
     endpoint: `http://127.0.0.1:${port}/command`,
     protocol:
-      `POST JSON body: { action: string, payload?: object }. GET /health liveness, GET /actions lists actions. Same port as MCP (default http://127.0.0.1:${port}); Cursor uses http://127.0.0.1:${port}/mcp (CC_MCP_PORT). Each action is an MCP tool with the same name; arguments are payload fields. execute_action kept for legacy clients.`,
+      `HTTP Command API: POST JSON { action: string, payload?: object } to this URL. GET /health for liveness; GET /actions returns the same metadata as the MCP tool catalog. MCP Streamable HTTP shares this port at http://127.0.0.1:${port}/mcp (override with env CC_MCP_PORT; default 18888). Each action maps to one MCP tool with the same name; tool arguments are the action payload fields. execute_action exists for legacy clients that send { action, payload } in one call.`,
     value_types: {
-      uuid: "Cocos asset/node uuid string or { __uuid__: string }; validated as standard or compact uuid",
-      assetRef: "Asset ref object with __uuid__; e.g. { __uuid__: \"<uuid from query_assets>\" }",
+      uuid:
+        "Cocos node or asset identifier: a standard or compact UUID string, or an object { __uuid__: string } (also accepts { uuid: string } in some payloads).",
+      assetRef:
+        "Serialized asset reference object containing __uuid__, e.g. { __uuid__: \"<uuid from query_assets>\" }.",
     },
     set_property_requirements: {
       resource_property:
-        "For resource-type properties (e.g. spriteFrame, prefab, clip), pass an asset reference, not a plain value. See resource_value_formats.",
+        "For resource-backed properties (e.g. spriteFrame, prefab, animation clip), pass an asset reference, not an arbitrary scalar. See resource_value_formats.",
       path_format:
-        "Node fields: keys like position, layer, scale. Component fields: __comps__.<index>.<name>, e.g. __comps__.0.contentSize. Do not replace dots with slashes. Use query_node_inspector for paths.",
+        "Node properties use dump keys (e.g. position, layer, scale). Component properties use __comps__.<index>.<name>, e.g. __comps__.0.contentSize. Keep dot notation; do not replace dots with slashes. Prefer paths from query_node_inspector.",
       resource_value_formats:
-        "1) { __uuid__ } or { uuid } from query_assets / query_property_asset_options; 2) uuid string; 3) assetPath or assetIndex in set_component_property / set_asset_reference. SpriteFrame sub-assets resolved by the bridge (e.g. @f9941).",
+        "1) Object { __uuid__ } or { uuid } from query_assets / query_property_asset_options; 2) bare UUID string; 3) assetIndex (with set_component_property / set_asset_reference) from query_property_asset_options. SpriteFrame sub-assets: pass the correct uuid (often with @…) from query_assets; the bridge can still resolve texture uuid to SpriteFrame where needed.",
     },
     actions: [
       {
         name: "ping",
-        description: "Ping to verify Cocos Editor and MCP Bridge are running",
+        description:
+          "Verify that the Cocos Editor and this MCP bridge extension are reachable; returns editorVersion and bridgeVersion",
         payload_schema: {},
         example_request: { action: "ping" },
       },
       {
-        name: "create_node",
-        description: "Create a node in the scene",
+        name: "query_editor_context",
+        description:
+          "Read-only: project path/name/uuid, editor and bridge versions, scene dirty flag, scene root node uuid/name from query-node-tree, and current Hierarchy node selection (Editor.Selection)",
+        payload_schema: {},
+        example_request: { action: "query_editor_context" },
+      },
+      {
+        name: "resolve_asset_location",
+        description:
+          "Read-only: given exactly one of uuid, db url, or project asset path, return uuid, db url, and filesystem path via asset-db (for lookups; do not use as a substitute for set_component_property values)",
         payload_schema: {
-          name: { type: "string", required: false, description: "Node name; default AI_Node" },
-          parent: { type: "string", required: false, description: "Parent node uuid; omit for scene root" },
+          uuid: { type: "string", required: false, description: "Asset uuid (main or sub-asset with @)" },
+          url: { type: "string", required: false, description: "db://assets/... or project-relative path resolvable by query-uuid" },
+          path: { type: "string", required: false, description: "Same as url: assets/... or db://..." },
+        },
+        example_request: {
+          action: "resolve_asset_location",
+          payload: { uuid: "<asset-uuid>" },
+        },
+      },
+      {
+        name: "get_console_error_summary",
+        description:
+          "Return recent Console entries with type error only, as structured objects (message, time); optional stack when includeStack is true",
+        payload_schema: {
+          limit: { type: "number", required: false, description: "Max errors to return from the tail; default 50, max 500" },
+          since: { type: "number", required: false, description: "Only errors with time greater than this ms timestamp" },
+          includeStack: { type: "boolean", required: false, description: "Include stack string per entry when true" },
+        },
+        example_request: { action: "get_console_error_summary", payload: { limit: 20 } },
+      },
+      {
+        name: "create_node",
+        description: "Create a new node in the active scene",
+        payload_schema: {
+          name: { type: "string", required: false, description: "Display name; default AI_Node" },
+          parent: { type: "string", required: false, description: "Parent node UUID; omit to parent under the scene root" },
         },
         example_request: { action: "create_node", payload: { name: "MyNode", parent: undefined } },
       },
       {
         name: "delete_node",
-        description: "Remove a node by uuid",
+        description: "Remove a node from the scene by UUID",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid to remove" },
+          uuid: { type: "string", required: true, description: "UUID of the node to remove" },
         },
         example_request: { action: "delete_node", payload: { uuid: "<node-uuid>" } },
       },
       {
         name: "update_node",
         description:
-          "Universal modifier: use native paths from query_node_inspector (node key or __comps__.index.key). Resource props: { __uuid__: \"<uuid>\" } or uuid string. Types inferred if omitted.",
+          "Set a single property on a node or component using the engine-native path from query_node_inspector (node field or __comps__.<index>.<property>). For assets use { __uuid__: \"...\" } or a UUID string. Omit type when the bridge can infer it.",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          path: { type: "string", required: true, description: "Native path: node keys or __comps__.<i>.<name>. See set_property_requirements.path_format" },
-          type: { type: "string", required: false, description: "Optional Cocos dump type; inferred from value if omitted" },
-          value: { type: "any", required: true, description: "Value: scalar or resource as { __uuid__ } or uuid string. See resource_value_formats." },
+          uuid: { type: "string", required: true, description: "Target node UUID" },
+          path: { type: "string", required: true, description: "Native path: node keys or __comps__.<i>.<name>; see set_property_requirements.path_format" },
+          type: { type: "string", required: false, description: "Optional Cocos dump type; inferred from value when omitted" },
+          value: { type: "any", required: true, description: "Scalar, vector, color, or asset as { __uuid__ } / UUID string; see resource_value_formats" },
         },
         example_request: { action: "update_node", payload: { uuid: "<uuid>", path: "__comps__.1.spriteFrame", value: { __uuid__: "<asset-uuid>" } } },
       },
       {
         name: "select_node",
-        description: "Select node(s) so Inspector shows and can edit them",
+        description: "Select one or more nodes so they appear in the Inspector",
         payload_schema: {
-          uuid: { type: "string | string[]", required: true, description: "Node uuid(s) to select" },
+          uuid: { type: "string | string[]", required: true, description: "Node UUID or list of UUIDs to select" },
         },
         example_request: { action: "select_node", payload: { uuid: "<node-uuid>" } },
       },
       {
         name: "update_node_properties",
         description:
-          "Batch set-property (same paths as update_node). For resource paths use { __uuid__ } or uuid string per path.",
+          "Set multiple properties in one request; paths and value rules match update_node. Use asset references per path where needed.",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          properties: { type: "object", required: true, description: "path -> value map. Resource paths need { __uuid__ } or uuid; scalars/Vec/Color as objects or numbers" },
-          types: { type: "object", required: false, description: "Optional per-path Cocos type (e.g. cc.SpriteFrame)" },
+          uuid: { type: "string", required: true, description: "Target node UUID" },
+          properties: { type: "object", required: true, description: "Map of path → value. Resource paths expect { __uuid__ } or a UUID string; vectors and colors as objects or numeric components" },
+          types: { type: "object", required: false, description: "Optional map of path → Cocos dump type (e.g. cc.SpriteFrame)" },
         },
         example_request: { action: "update_node_properties", payload: { uuid: "<uuid>", properties: { "layer": 25, "__comps__.0.contentSize": { width: 360, height: 640 }, "__comps__.1.spriteFrame": { __uuid__: "<asset-uuid>" }, "__comps__.1.color": { r: 255, g: 255, b: 255, a: 255 } } } },
       },
       {
         name: "add_component",
-        description: "Add a component to a node",
+        description: "Attach a component to a node",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          componentName: { type: "string", required: true, description: "Component name, e.g. cc.Sprite" },
+          uuid: { type: "string", required: true, description: "Target node UUID" },
+          componentName: { type: "string", required: true, description: "Engine component name, e.g. cc.Sprite" },
         },
         example_request: { action: "add_component", payload: { uuid: "<uuid>", componentName: "cc.Sprite" } },
       },
       {
         name: "query_node",
-        description: "Find node uuid by name in scene tree",
+        description: "Resolve a node UUID by its display name in the current scene",
         payload_schema: {
-          name: { type: "string", required: true, description: "Node name" },
+          name: { type: "string", required: true, description: "Hierarchy display name to search for" },
         },
         example_request: { action: "query_node", payload: { name: "Canvas" } },
       },
       {
         name: "query_tree",
-        description: "Get full scene node tree",
+        description: "Return the full node hierarchy of the active scene",
         payload_schema: {},
         example_request: { action: "query_tree" },
       },
       {
         name: "query_node_info",
-        description: "Get single node full dump; use query_node_inspector for settable properties and hints",
+        description: "Return the engine serialization dump for one node; use query_node_inspector for Inspector-aligned paths and writable fields",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          inspector: { type: "boolean", required: false, description: "If true, also return inspector summary" },
+          uuid: { type: "string", required: true, description: "Node UUID" },
+          inspector: { type: "boolean", required: false, description: "When true, include a compact inspector-style summary" },
         },
         example_request: { action: "query_node_info", payload: { uuid: "<uuid>" } },
       },
       {
         name: "query_node_inspector",
-        description: "Get full WYSIWYG node properties (node + all components); returns path, type, value for every field; use update_node with returned path to modify any property",
+        description: "List every settable property for the node and its components (path, type, current value), aligned with the Inspector; pass each path to update_node to edit",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          includeDump: { type: "boolean", required: false, description: "If true, include full dump" },
+          uuid: { type: "string", required: true, description: "Node UUID" },
+          includeDump: { type: "boolean", required: false, description: "When true, attach the full engine dump as well" },
         },
         example_request: { action: "query_node_inspector", payload: { uuid: "<uuid>" } },
       },
       {
         name: "query_property_asset_options",
-        description: "Get the list of valid asset options for a resource reference property (e.g. Sprite Frame list); use returned index or path when setting",
+        description: "List assignable assets for a resource property (same choices as the Inspector picker); use a returned row index as assetIndex or the path when assigning",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          component: { type: "number | string", required: false, description: "Optional component index or type; if omitted, match property across components" },
-          property: { type: "string", required: true, description: "Property name, e.g. spriteFrame" },
-          limit: { type: "number", required: false, description: "Max rows; default 200" },
+          uuid: { type: "string", required: true, description: "Node UUID" },
+          component: { type: "number | string", required: false, description: "Component index (0-based) or type name; if omitted, the first matching property name wins" },
+          property: { type: "string", required: true, description: "Serialized property name, e.g. spriteFrame" },
+          limit: { type: "number", required: false, description: "Maximum rows to return; default 200" },
         },
         example_request: { action: "query_property_asset_options", payload: { uuid: "<node-uuid>", property: "spriteFrame" } },
       },
       {
         name: "save_project",
-        description: "Save current scene. Optional path or name to save to that path without dialog",
+        description:
+          "Save the active scene to disk (snapshot then persist). Uses an explicit path only—no Save-As dialog. Omit name and path to write db://assets/scenes/main.scene (automation default).",
         payload_schema: {
-          path: { type: "string", required: false, description: "Save path relative to project, e.g. assets/scenes/Level2.scene" },
-          name: { type: "string", required: false, description: "Scene file name without extension; saved under assets/scenes/<name>.scene" },
+          path: {
+            type: "string",
+            required: false,
+            description: "db://assets/... or assets/.../Foo.scene; .scene suffix added when missing. A bare filename is saved under assets/scenes/",
+          },
+          name: { type: "string", required: false, description: "Filename without extension; saved as assets/scenes/<name>.scene" },
         },
         example_request: { action: "save_project", payload: { name: "Level2" } },
       },
       {
-        name: "list_actions",
-        description: "Get metadata of all actions for MCP tool discovery",
-        payload_schema: {},
-        example_request: { action: "list_actions" },
-      },
-      {
         name: "get_console_logs",
-        description: "Get console log entries from the editor Console panel",
+        description: "Read log lines from the editor Console panel",
         payload_schema: {
-          limit: { type: "number", required: false, description: "Max entries; default all" },
-          since: { type: "number", required: false, description: "Only logs with time > this ms timestamp" },
-          type: { type: "string", required: false, description: "Filter: log | info | warn | error" },
+          limit: { type: "number", required: false, description: "Maximum entries; omit for all buffered lines" },
+          since: { type: "number", required: false, description: "Only entries with timestamp greater than this (milliseconds)" },
+          type: { type: "string", required: false, description: "Severity filter: log | info | warn | error" },
         },
         example_request: { action: "get_console_logs", payload: { limit: 100 } },
       },
       {
         name: "query_assets",
-        description: "Query project assets by type/pattern, returns uuid, path, type",
+        description: "Search project assets by glob, file extension, and/or Cocos type; each hit includes UUID, db URL, and type",
         payload_schema: {
           pattern: {
             type: "string",
             required: false,
             description:
-              "Glob: db://assets/** or assets/**; empty query may fall back to include project assets",
+              "Glob such as db://assets/** or assets/**; when empty the bridge may broaden the search to list project assets",
           },
           extname: {
             type: "string | string[]",
             required: false,
-            description: "Filter by extension; string or string[]",
+            description: "File extension filter, e.g. .png or [\".png\", \".jpg\"]",
           },
           ccType: {
             type: "string | string[]",
             required: false,
-            description: "Filter by engine type; string or string[]",
+            description: "Cocos asset type filter (engine class name or script UUID)",
           },
-          limit: { type: "number", required: false, description: "Max entries" },
+          limit: { type: "number", required: false, description: "Maximum number of results" },
         },
         example_request: {
           action: "query_assets",
@@ -194,193 +228,199 @@ export function getActionsInfo(): {
       },
       {
         name: "set_parent",
-        description: "Reparent node(s) to a new parent",
+        description: "Reparent one or more nodes under a different parent",
         payload_schema: {
-          uuids: { type: "string | string[]", required: true, description: "Node uuid(s) to move" },
-          parent: { type: "string", required: true, description: "New parent node uuid" },
-          keepWorldTransform: { type: "boolean", required: false, description: "Keep world transform" },
+          uuids: { type: "string | string[]", required: true, description: "Node UUID(s) to reparent" },
+          parent: { type: "string", required: true, description: "New parent node UUID" },
+          keepWorldTransform: { type: "boolean", required: false, description: "Preserve world position/rotation/scale after reparenting" },
         },
         example_request: { action: "set_parent", payload: { uuids: "<uuid>", parent: "<parent-uuid>" } },
       },
       {
         name: "set_node_order",
-        description: "Set node sibling order (0-based index under parent)",
+        description: "Set a node's sibling index under its parent (0 = first child)",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid to reorder" },
-          parent: { type: "string", required: false, description: "Parent uuid; resolved from node if omitted" },
-          index: { type: "number", required: true, description: "Sibling index (0-based)" },
+          uuid: { type: "string", required: true, description: "Node UUID to reorder" },
+          parent: { type: "string", required: false, description: "Parent UUID; inferred from the node when omitted" },
+          index: { type: "number", required: true, description: "Target sibling index (0-based)" },
         },
         example_request: { action: "set_node_order", payload: { uuid: "<node-uuid>", index: 0 } },
       },
       {
         name: "move_node_order",
-        description: "Move node up/down among siblings (offset: negative=up, positive=down)",
+        description: "Move a node among siblings by a signed step count (negative toward earlier siblings, positive toward later ones)",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid to move" },
-          parent: { type: "string", required: false, description: "Parent uuid; resolved from node if omitted" },
-          offset: { type: "number", required: true, description: "Steps: negative up, positive down" },
+          uuid: { type: "string", required: true, description: "Node UUID to move" },
+          parent: { type: "string", required: false, description: "Parent UUID; inferred from the node when omitted" },
+          offset: { type: "number", required: true, description: "Number of sibling positions to shift (non-zero integer)" },
         },
         example_request: { action: "move_node_order", payload: { uuid: "<node-uuid>", offset: -1 } },
       },
       {
         name: "widget_set_full_stretch",
-        description: "Set node cc.Widget to full stretch (align all edges, stretch width/height, margins). Use this to set all at once",
+        description:
+          "Configure cc.Widget for full-rect stretch (all edges aligned, horizontal and vertical stretch, optional margins). The node must already have cc.Widget—add it with add_component first if missing",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid" },
-          left: { type: "number", required: false, description: "Left margin; default 0" },
-          right: { type: "number", required: false, description: "Right margin; default 0" },
-          top: { type: "number", required: false, description: "Top margin; default 0" },
-          bottom: { type: "number", required: false, description: "Bottom margin; default 0" },
+          uuid: { type: "string", required: true, description: "Node UUID that owns cc.Widget" },
+          left: { type: "number", required: false, description: "Left margin in pixels; default 0" },
+          right: { type: "number", required: false, description: "Right margin in pixels; default 0" },
+          top: { type: "number", required: false, description: "Top margin in pixels; default 0" },
+          bottom: { type: "number", required: false, description: "Bottom margin in pixels; default 0" },
         },
         example_request: { action: "widget_set_full_stretch", payload: { uuid: "<node-uuid>", left: 0, right: 0, top: 0, bottom: 0 } },
       },
       {
         name: "duplicate_node",
-        description: "Duplicate node(s) and their children, returns new uuids",
+        description: "Clone node subtree(s); response includes UUIDs of the new roots",
         payload_schema: {
-          uuids: { type: "string | string[]", required: true, description: "Node uuid(s) to duplicate" },
+          uuids: { type: "string | string[]", required: true, description: "Root node UUID(s) to duplicate" },
         },
         example_request: { action: "duplicate_node", payload: { uuids: "<uuid>" } },
       },
       {
         name: "open_scene",
-        description: "Open a scene by its asset uuid",
+        description: "Open a .scene asset in the editor by its asset UUID",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Scene asset uuid (query .scene via query_assets)" },
+          uuid: { type: "string", required: true, description: "UUID of the scene asset (discover via query_assets on *.scene)" },
         },
         example_request: { action: "open_scene", payload: { uuid: "<scene-asset-uuid>" } },
       },
       {
         name: "query_scenes",
-        description: "List all scene assets in the project",
+        description: "List scene assets (.scene) registered in the project",
         payload_schema: {
-          limit: { type: "number", required: false, description: "Max entries" },
+          limit: { type: "number", required: false, description: "Maximum number of scenes to return" },
         },
         example_request: { action: "query_scenes", payload: {} },
       },
       {
         name: "set_asset_reference",
-        description: "Set component asset reference. Provide one of: assetRef (with __uuid__), assetUuid, assetPath, or assetIndex from query_property_asset_options",
+        description:
+          "Assign a resource to a component property using assetRef ({ __uuid__ }), assetUuid, or assetIndex from query_property_asset_options (project file paths are not accepted)",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid (see value_types.uuid)" },
-          path: { type: "string", required: true, description: "Property path: components/<i>/__value__/<name>, e.g. components/0/__value__/spriteFrame" },
-          assetUuid: { type: "string", required: false, description: "Asset uuid string; format validated" },
-          assetRef: { type: "object", required: false, description: "Asset ref object with __uuid__, e.g. { __uuid__: \"...\" }" },
-          assetRefJson: { type: "string", required: false, description: "JSON string of asset ref; parsed object must include __uuid__" },
-          assetPath: { type: "string", required: false, description: "Project asset path; bridge resolves uuid (images to SpriteFrame sub-asset)" },
-          assetIndex: { type: "number", required: false, description: "0-based index in query_property_asset_options; path required" },
+          uuid: { type: "string", required: true, description: "Target node UUID (see value_types.uuid)" },
+          path: { type: "string", required: true, description: "Bridge path: components/<i>/__value__/<name>, e.g. components/0/__value__/spriteFrame" },
+          assetUuid: { type: "string", required: false, description: "Bare asset UUID string" },
+          assetRef: { type: "object", required: false, description: "Reference object with __uuid__, e.g. { __uuid__: \"...\" }" },
+          assetRefJson: { type: "string", required: false, description: "JSON-encoded reference; parsed object must contain __uuid__" },
+          assetIndex: { type: "number", required: false, description: "0-based row from query_property_asset_options; path is required with this option" },
         },
-        example_request: { action: "set_asset_reference", payload: { uuid: "<node-uuid>", path: "components/0/__value__/spriteFrame", assetPath: "textures/game_bg" } },
+        example_request: {
+          action: "set_asset_reference",
+          payload: { uuid: "<node-uuid>", path: "components/0/__value__/spriteFrame", assetUuid: "<spriteframe-asset-uuid>" },
+        },
       },
       {
         name: "set_component_property",
         description:
-          "Set component property. For resources use value (uuid or { __uuid__ }), assetPath, or assetIndex from query_property_asset_options. Ensure cc.Sprite exists before sprite props.",
+          "Set a single component property by index or type name. For asset-backed fields use value (UUID or { __uuid__ }) or assetIndex from query_property_asset_options—do not pass project file paths. Add cc.Sprite before assigning sprite properties.",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Node uuid (see value_types.uuid)" },
-          component: { type: "number | string", required: true, description: "Component index (0-based) or type name" },
-          property: { type: "string", required: true, description: "Property name, e.g. string, spriteFrame, color" },
-          value: { type: "any", required: false, description: "Value: scalar or resource uuid / { __uuid__ }; or use assetPath/assetIndex" },
-          valueJson: { type: "string", required: false, description: "JSON string for value; resource refs need __uuid__ inside" },
-          assetPath: { type: "string", required: false, description: "For resource props: project path; bridge resolves SpriteFrame for images" },
-          assetIndex: { type: "number", required: false, description: "For resource props: 0-based index from query_property_asset_options" },
-          type: { type: "string", required: false, description: "Optional dump type with value, e.g. cc.SpriteFrame" },
+          uuid: { type: "string", required: true, description: "Target node UUID (see value_types.uuid)" },
+          component: { type: "number | string", required: true, description: "Component index (0-based) or registered type name (e.g. cc.Sprite)" },
+          property: { type: "string", required: true, description: "Serialized property name, e.g. string, spriteFrame, color" },
+          value: { type: "any", required: false, description: "Literal value, UUID string, or { __uuid__ }; omit only when using assetIndex alone for a resource property" },
+          valueJson: { type: "string", required: false, description: "JSON-encoded value; embedded asset refs must use __uuid__" },
+          assetIndex: { type: "number", required: false, description: "0-based row from query_property_asset_options (resource properties when value is omitted)" },
+          type: { type: "string", required: false, description: "Optional Cocos dump type to pair with value, e.g. cc.SpriteFrame" },
         },
-        example_request: { action: "set_component_property", payload: { uuid: "<node-uuid>", component: "cc.Sprite", property: "spriteFrame", assetPath: "textures/game_bg" } },
+        example_request: {
+          action: "set_component_property",
+          payload: { uuid: "<node-uuid>", component: "cc.Sprite", property: "spriteFrame", value: { __uuid__: "<spriteframe-asset-uuid>" } },
+        },
       },
       {
         name: "query_project_config",
-        description: "Read project settings (e.g. engine, project, builder, device package config)",
+        description: "Read a project settings package (e.g. engine, project, builder, packages)",
         payload_schema: {
-          key: { type: "string", required: true, description: "Config package key" },
-          path: { type: "string", required: false, description: "Config path; omit for whole package" },
+          key: { type: "string", required: true, description: "Settings package id (Editor.Project API key)" },
+          path: { type: "string", required: false, description: "Dot or slash path inside the package; omit to return the whole object" },
         },
         example_request: { action: "query_project_config", payload: { key: "engine" } },
       },
       {
         name: "set_project_config",
-        description: "Write project setting at key/path",
+        description: "Write a project setting value at package key and path",
         payload_schema: {
-          key: { type: "string", required: true, description: "Config package key" },
-          path: { type: "string", required: true, description: "Config path; nested objects are flattened to leaf paths" },
-          value: { type: "any", required: true, description: "Value: scalar or object for compound paths" },
+          key: { type: "string", required: true, description: "Settings package id" },
+          path: { type: "string", required: true, description: "Target path; nested objects in value are flattened to multiple leaf writes" },
+          value: { type: "any", required: true, description: "New value: scalar or object (object values expand to child paths)" },
         },
         example_request: { action: "set_project_config", payload: { key: "project", path: "general.designResolution", value: { width: 360, height: 640, fitWidth: false, fitHeight: true } } },
       },
       {
         name: "clear_scene",
-        description: "Clear current scene (remove all root children, keep root)",
+        description: "Delete every child of the scene root node (the root itself remains)",
         payload_schema: {},
         example_request: { action: "clear_scene" },
       },
       {
         name: "clear_selection",
-        description: "Clear current selection (e.g. nodes)",
+        description: "Clear the editor selection (nodes and related objects)",
         payload_schema: {},
         example_request: { action: "clear_selection" },
       },
       {
         name: "clear_console",
-        description: "Clear editor Console panel logs",
+        description: "Clear the editor Console panel output",
         payload_schema: {
-          regex: { type: "string", required: false, description: "Optional regex to filter lines to clear" },
+          regex: { type: "string", required: false, description: "When set, only lines matching this regex are cleared" },
         },
         example_request: { action: "clear_console" },
       },
       {
         name: "clear_console_logs",
-        description: "Same as clear_console",
+        description: "Alias of clear_console",
         payload_schema: {},
         example_request: { action: "clear_console_logs" },
       },
       {
         name: "refresh_assets",
-        description: "Refresh assets at path or full library",
+        description: "Refresh the asset database for a folder or the entire library",
         payload_schema: {
-          path: { type: "string", required: false, description: "Asset path; omit to refresh whole library" },
+          path: { type: "string", required: false, description: "Folder or asset URL to refresh; omit for a full-library refresh" },
         },
         example_request: { action: "refresh_assets", payload: { path: "assets" } },
       },
       {
         name: "reimport_asset",
-        description: "Reimport asset by uuid",
+        description: "Force the importer to run again for an asset",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Asset uuid" },
+          uuid: { type: "string", required: true, description: "Asset UUID" },
         },
         example_request: { action: "reimport_asset", payload: { uuid: "<asset-uuid>" } },
       },
       {
         name: "create_asset",
-        description: "Create new asset file in project",
+        description: "Create a new file under the project assets tree",
         payload_schema: {
           path: {
             type: "string",
             required: true,
-            description: "Path relative to project root",
+            description: "Destination: assets/..., db://assets/..., or relative under assets/ (normalized to db:// for the editor API)",
           },
           content: {
             type: "string",
             required: true,
-            description: "File content string (UTF-8 recommended)",
+            description: "Initial file body as UTF-8 text",
           },
-          overwrite: { type: "boolean", required: false, description: "Overwrite if exists" },
-          rename: { type: "boolean", required: false, description: "Auto-rename on conflict" },
+          overwrite: { type: "boolean", required: false, description: "Replace the file when it already exists" },
+          rename: { type: "boolean", required: false, description: "Pick a non-conflicting name automatically" },
         },
         example_request: { action: "create_asset", payload: { path: "assets/config.json", content: "{}" } },
       },
       {
         name: "delete_asset",
-        description: "Delete asset by uuid or path",
+        description: "Remove an asset from the project by UUID or path",
         payload_schema: {
           uuid: {
             type: "string",
             required: false,
-            description: "Asset uuid (either uuid or path required; uuid wins if both)",
+            description: "Asset UUID (provide uuid or path; uuid takes precedence if both are set)",
           },
           path: {
             type: "string",
             required: false,
-            description: "Asset path relative to project; alternative to uuid",
+            description: "Project-relative asset path when uuid is not used",
           },
         },
         example_request: {
@@ -390,55 +430,55 @@ export function getActionsInfo(): {
       },
       {
         name: "copy_asset",
-        description: "Copy asset to new path",
+        description: "Duplicate an asset to another location",
         payload_schema: {
           src: {
             type: "string",
             required: true,
-            description: "Source path or uuid (path relative to project)",
+            description: "Source UUID or project-relative path",
           },
           dest: {
             type: "string",
             required: true,
-            description: "Destination path relative to project",
+            description: "Destination path relative to the project root",
           },
-          overwrite: { type: "boolean", required: false, description: "Overwrite if exists" },
-          rename: { type: "boolean", required: false, description: "Auto-rename on conflict" },
+          overwrite: { type: "boolean", required: false, description: "Replace destination when it exists" },
+          rename: { type: "boolean", required: false, description: "Pick a non-conflicting destination name" },
         },
         example_request: { action: "copy_asset", payload: { src: "assets/a.png", dest: "assets/b.png" } },
       },
       {
         name: "move_asset",
-        description: "Move or rename asset",
+        description: "Move or rename an asset within the project",
         payload_schema: {
           src: {
             type: "string",
             required: true,
-            description: "Source path or uuid",
+            description: "Source UUID or project-relative path",
           },
           dest: {
             type: "string",
             required: true,
-            description: "Destination path",
+            description: "Target path relative to the project root",
           },
-          overwrite: { type: "boolean", required: false, description: "Overwrite if exists" },
-          rename: { type: "boolean", required: false, description: "Auto-rename on conflict" },
+          overwrite: { type: "boolean", required: false, description: "Replace destination when it exists" },
+          rename: { type: "boolean", required: false, description: "Pick a non-conflicting destination name" },
         },
         example_request: { action: "move_asset", payload: { src: "assets/old.json", dest: "assets/new.json" } },
       },
       {
         name: "query_asset_info",
-        description: "Get single asset info by uuid or path",
+        description: "Return metadata for one asset",
         payload_schema: {
           uuid: {
             type: "string",
             required: false,
-            description: "Asset uuid (either uuid or path required; uuid wins if both)",
+            description: "Asset UUID (uuid or path required; uuid wins if both)",
           },
           path: {
             type: "string",
             required: false,
-            description: "Asset path relative to project; alternative to uuid",
+            description: "Project-relative path when uuid is omitted",
           },
         },
         example_request: {
@@ -448,30 +488,30 @@ export function getActionsInfo(): {
       },
       {
         name: "open_asset",
-        description: "Open asset in editor",
+        description: "Open an asset in the appropriate editor inspector",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Asset uuid" },
+          uuid: { type: "string", required: true, description: "Asset UUID" },
         },
         example_request: { action: "open_asset", payload: { uuid: "<asset-uuid>" } },
       },
       {
         name: "save_asset",
-        description: "Save asset file content",
+        description: "Overwrite an asset file on disk with new text content",
         payload_schema: {
           uuid: {
             type: "string",
             required: false,
-            description: "Asset uuid (either uuid or path required; uuid wins if both)",
+            description: "Asset UUID (uuid or path required; uuid wins if both)",
           },
           path: {
             type: "string",
             required: false,
-            description: "Asset path relative to project; alternative to uuid",
+            description: "Project-relative path when uuid is omitted",
           },
           content: {
             type: "string",
             required: true,
-            description: "New content (replaces file)",
+            description: "Full replacement file body",
           },
         },
         example_request: {
@@ -481,22 +521,22 @@ export function getActionsInfo(): {
       },
       {
         name: "clear_asset",
-        description: "Clear asset file content (write empty or optional placeholder; does not delete file)",
+        description: "Truncate or replace an asset file body without deleting the asset entry",
         payload_schema: {
           uuid: {
             type: "string",
             required: false,
-            description: "Asset uuid (either uuid or path required; uuid wins if both)",
+            description: "Asset UUID (uuid or path required; uuid wins if both)",
           },
           path: {
             type: "string",
             required: false,
-            description: "Asset path relative to project; alternative to uuid",
+            description: "Project-relative path when uuid is omitted",
           },
           content: {
             type: "string",
             required: false,
-            description: "Placeholder after clear; default empty string",
+            description: "Optional replacement text after clear; defaults to empty string",
           },
         },
         example_request: {
@@ -506,60 +546,132 @@ export function getActionsInfo(): {
       },
       {
         name: "query_asset_dependencies",
-        description: "Get asset dependencies",
+        description: "List assets this asset depends on",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Asset uuid or path" },
-          type: { type: "string", required: false, description: "asset | script | all" },
+          uuid: { type: "string", required: true, description: "Asset UUID or project-relative path" },
+          type: { type: "string", required: false, description: "Dependency kind: asset | script | all" },
         },
         example_request: { action: "query_asset_dependencies", payload: { uuid: "<asset-uuid>" } },
       },
       {
         name: "query_asset_users",
-        description: "Get assets that reference this asset",
+        description: "List assets that reference the given asset",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Asset uuid or path" },
-          type: { type: "string", required: false, description: "asset | script | all" },
+          uuid: { type: "string", required: true, description: "Asset UUID or project-relative path" },
+          type: { type: "string", required: false, description: "Reference kind: asset | script | all" },
         },
         example_request: { action: "query_asset_users", payload: { uuid: "<asset-uuid>" } },
       },
       {
         name: "undo",
-        description: "Undo the last editor operation",
+        description: "Undo the most recent editor undoable action",
         payload_schema: {},
         example_request: { action: "undo" },
       },
       {
         name: "redo",
-        description: "Redo the last editor operation",
+        description: "Redo the last undone editor action",
         payload_schema: {},
         example_request: { action: "redo" },
       },
       {
         name: "instantiate_prefab",
-        description: "Instantiate a Prefab asset into the scene",
+        description:
+          "Create a scene instance from a .prefab asset. Supply prefabUuid or prefabPath (alias assetPath). The bridge tries compatible editor create-node payloads.",
         payload_schema: {
-          prefabUuid: { type: "string", required: true, description: "Prefab asset uuid" },
-          parent: { type: "string", required: false, description: "Parent uuid; omit for scene root" }
+          prefabUuid: { type: "string", required: false, description: "UUID of the .prefab asset from query_assets" },
+          prefabPath: { type: "string", required: false, description: "Project path such as assets/prefabs/Hero.prefab" },
+          assetPath: { type: "string", required: false, description: "Same as prefabPath" },
+          parent: { type: "string", required: false, description: "Parent node UUID; omit to parent under the scene root" },
+          name: { type: "string", required: false, description: "Optional new name for the instantiated root node" },
+          position: {
+            type: "object",
+            required: false,
+            description: "Optional { x, y, z? } applied to the new root after creation",
+          },
         },
-        example_request: { action: "instantiate_prefab", payload: { prefabUuid: "<prefab-uuid>" } },
+        example_request: { action: "instantiate_prefab", payload: { prefabPath: "assets/prefabs/Hero.prefab", parent: "<parent-uuid>" } },
       },
       {
         name: "build_project",
-        description: "Trigger project build pipeline",
+        description: "Start a Cocos Creator build for the open project",
         payload_schema: {
-          platform: { type: "string", required: false, description: "Build platform; default web-mobile" }
+          platform: { type: "string", required: false, description: "Build template name; default web-mobile" }
         },
         example_request: { action: "build_project", payload: { platform: "web-mobile" } }
       },
       {
         name: "create_prefab",
-        description: "Create a prefab asset from a specified node in the scene",
+        description:
+          "Serialize a scene node subtree to a new .prefab under assets/ (db:// URL). Refreshes the destination folder in the asset database; call save_project to persist the scene.",
         payload_schema: {
-          uuid: { type: "string", required: true, description: "Source node uuid for prefab" },
-          path: { type: "string", required: true, description: "Save path, e.g. assets/prefabs/MyNode.prefab" },
+          uuid: { type: "string", required: false, description: "Root node UUID to export (or use nodeUuid)" },
+          nodeUuid: { type: "string", required: false, description: "Alias of uuid" },
+          path: {
+            type: "string",
+            required: true,
+            description: "Output path such as assets/prefabs/Name.prefab or db://assets/...; .prefab suffix added when missing",
+          },
         },
         example_request: { action: "create_prefab", payload: { uuid: "<node-uuid>", path: "assets/prefabs/MyNode.prefab" } },
-      }
+      },
+      {
+        name: "create_sprite_frame_animation",
+        description:
+          "Author a 2D flip-book AnimationClip (.anim) that animates cc.Sprite.spriteFrame. Writes serialized clip JSON under assets/ and can assign cc.Animation.defaultClip on a target node. The Sprite must live on the same node as cc.Animation or on a child named by spriteNodePath.",
+        payload_schema: {
+          frames: {
+            type: "array",
+            required: true,
+            description:
+              "Ordered frames: project paths to textures or SpriteFrame assets, or SpriteFrame UUIDs; images resolve to SpriteFrame sub-assets",
+          },
+          path: {
+            type: "string",
+            required: true,
+            description: "Output clip path, e.g. assets/animations/run.anim",
+          },
+          fps: { type: "number", required: false, description: "Playback rate in frames per second; default 12" },
+          wrapMode: {
+            type: "string",
+            required: false,
+            description: "Clip wrap mode: loop | normal; default loop",
+          },
+          clipName: { type: "string", required: false, description: "Clip display name; defaults to the file name stem" },
+          spriteNodePath: {
+            type: "string",
+            required: false,
+            description: "Child path from the Animation host when cc.Sprite is not on the same node (e.g. Icon)",
+          },
+          spriteChildPath: { type: "string", required: false, description: "Alias of spriteNodePath" },
+          nodeUuid: {
+            type: "string",
+            required: false,
+            description: "Scene node that owns or will receive cc.Animation; when set, defaultClip points to the new clip",
+          },
+          uuid: {
+            type: "string",
+            required: false,
+            description: "Alias of nodeUuid for wiring",
+          },
+          playOnLoad: {
+            type: "boolean",
+            required: false,
+            description: "When wiring Animation, also set playOnLoad (default true)",
+          },
+          overwrite: { type: "boolean", required: false, description: "Replace an existing file at path" },
+          rename: { type: "boolean", required: false, description: "Pick a non-conflicting output name" },
+        },
+        example_request: {
+          action: "create_sprite_frame_animation",
+          payload: {
+            frames: ["assets/textures/hero_01.png", "assets/textures/hero_02.png"],
+            path: "assets/animations/hero_run.anim",
+            fps: 12,
+            nodeUuid: "<node-with-sprite>",
+          },
+        },
+      },
     ],
   };
 }

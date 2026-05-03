@@ -48,6 +48,47 @@ const { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } =
 type McpServerInstance = InstanceType<typeof Server>;
 type StreamableTransport = InstanceType<typeof StreamableHTTPServerTransport>;
 
+/** Make failures obvious in MCP tool text (models often skim raw JSON). */
+function formatMcpToolResultBody(action: string, httpRes: globalThis.Response, body: string): string {
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = JSON.parse(body) as Record<string, unknown>;
+  } catch {
+    /* not JSON */
+  }
+
+  if (!httpRes.ok) {
+    const detail = parsed ? JSON.stringify(parsed, null, 2) : body;
+    return [
+      "!!! COMMAND HTTP ERROR (treat as failure) !!!",
+      `action: ${action}`,
+      `http_status: ${httpRes.status}`,
+      detail ? `body:\n${detail}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (parsed && parsed.status === "error") {
+    const act = typeof parsed.action === "string" ? parsed.action : action;
+    const lines: string[] = [
+      "!!! COMMAND FAILED — read engine/Cocos message before assuming success !!!",
+      `action: ${act}`,
+    ];
+    if (typeof parsed.message === "string") lines.push(`message: ${parsed.message}`);
+    if (typeof parsed.reason === "string") lines.push(`reason: ${parsed.reason}`);
+    if (typeof parsed.set_status === "string") lines.push(`set_status: ${parsed.set_status}`);
+    if (typeof parsed.hint === "string") lines.push(`hint: ${parsed.hint}`);
+    if (parsed.failed != null) lines.push(`failed: ${JSON.stringify(parsed.failed)}`);
+    if (parsed.failed_props != null) lines.push(`failed_props: ${JSON.stringify(parsed.failed_props)}`);
+    if (parsed.updated != null) lines.push(`updated: ${JSON.stringify(parsed.updated)}`);
+    lines.push("", "full_json:", body);
+    return lines.join("\n");
+  }
+
+  return body;
+}
+
 type PayloadField = {
   type: string;
   required?: boolean;
@@ -111,15 +152,15 @@ function createBridgeMcpServer(commandBaseUrl: string): McpServerInstance {
     tools.push({
       name: "execute_action",
       description:
-        "Legacy: pass action + payload in one call (same as POST /command). Prefer calling each action as its own tool.",
+        "Legacy dispatcher: send { action, payload } in one call, identical to POST /command. Prefer invoking each action as a dedicated tool.",
       inputSchema: {
         type: "object",
         properties: {
-          action: { type: "string", description: "e.g. ping, query_tree" },
+          action: { type: "string", description: "Action name, e.g. ping or query_tree" },
           payload: {
             type: "object",
             additionalProperties: true,
-            description: "Optional",
+            description: "Optional payload object for that action",
           },
         },
         required: ["action"],
@@ -159,8 +200,9 @@ function createBridgeMcpServer(commandBaseUrl: string): McpServerInstance {
         body: JSON.stringify({ action, payload }),
       });
       const text = await res.text();
+      const out = formatMcpToolResultBody(action, res, text);
       return {
-        content: [{ type: "text" as const, text }],
+        content: [{ type: "text" as const, text: out }],
       };
     },
   );

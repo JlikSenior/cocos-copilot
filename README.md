@@ -26,7 +26,8 @@ flowchart LR
 
 1. **Single port** (default **`18888`**, override with **`CC_MCP_PORT`**): one Express app serves **`GET /`**, **`/health`**, **`/actions`**, **`POST /command`**, and **`/mcp`** (MCP Streamable HTTP from `@modelcontextprotocol/sdk`).
 2. **Command API**: `GET /actions` lists every action and `payload_schema`; `POST /command` runs `{ "action": "<name>", "payload": { … } }`.
-3. **MCP**: each action is a **tool with the same name** as `action`; the MCP layer `fetch`es `POST /command` on the same host/port. Compatibility tool **`execute_action`** forwards `{ action, payload }` to `/command`.
+3. **MCP**: each action is a **tool with the same name** as `action`; the MCP layer `fetch`es `POST /command` on the same host/port. Compatibility tool **`execute_action`** forwards `{ action, payload }` to `/command`.  
+   **In Cursor (and similar MCP clients)**: the full tool surface is **already exposed by MCP** (tool list + workspace **`mcps/<server>/tools/*.json`**). You **do not** need to call HTTP **just to enumerate actions**.
 
 Entry point: `source/main.ts` (`load` / `unload`). HTTP + MCP wiring: `source/mcp-host.ts`. Command dispatch: `source/post-command.ts`. Tool metadata: `source/actions-schema.ts` (`getActionsInfo()`).
 
@@ -41,9 +42,9 @@ Entry point: `source/main.ts` (`load` / `unload`). HTTP + MCP wiring: `source/mc
 | **Components** | `add_component`, `instantiate_prefab`, `create_prefab` |
 | **Assets** | `query_assets`, `query_asset_info`, `refresh_assets`, `reimport_asset`, `create_asset`, `delete_asset`, `copy_asset`, `move_asset`, `open_asset`, `save_asset`, `clear_asset`, `query_asset_dependencies`, `query_asset_users` |
 | **Project** | `query_project_config`, `set_project_config`, `save_project`, `build_project` |
-| **Editor** | `ping`, `list_actions`, `get_console_logs`, `clear_console` / `clear_console_logs` |
+| **Editor** | `ping`, `get_console_logs`, `clear_console` / `clear_console_logs` |
 
-Full names, descriptions, and `payload_schema` are always available from **`GET http://127.0.0.1:<CC_MCP_PORT>/actions`** (default port **18888**, or the `list_actions` command).
+**Contract**: **MCP users** — use the client tool list and **`mcps/user-cocos-copilot/tools/*.json`**. **HTTP-only** clients calling `POST /command` may use **`GET http://127.0.0.1:<CC_MCP_PORT>/actions`** (default **18888**) for the same metadata.
 
 ---
 
@@ -205,7 +206,7 @@ Set **before** starting Cocos Creator if you need to change the MCP listen port:
 
 ## Docs
 
-- [Usage & verification (TESTING.md)](docs/TESTING.md) — may lag the current bridge; prefer **`GET /actions`** for the live contract.
+- [Usage & verification (TESTING.md)](docs/TESTING.md) — may lag the current bridge; **MCP users**: prefer **`mcps/.../tools/*.json`**; **HTTP-only**: **`GET /actions`**.
 - [Publish to Cocos Store (STORE.md)](docs/STORE.md) — packaging and store submission
 
 ---

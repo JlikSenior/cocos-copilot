@@ -26,7 +26,8 @@ flowchart LR
 
 1. **单端口**（默认 **`18888`**，用 **`CC_MCP_PORT`** 覆盖）：同一 Express 应用提供 **`GET /`、`/health`、`/actions`、`POST /command`** 与 **`/mcp`**（`@modelcontextprotocol/sdk` 的 Streamable HTTP）。
 2. **Command API**：`GET /actions` 列出 action 与 `payload_schema`；`POST /command` 执行 `{ "action": "<名称>", "payload": { … } }`。
-3. **MCP**：每个 action 对应**同名工具**；MCP 层通过本机 **`fetch` 调同端口的 `POST /command`**。兼容工具 **`execute_action`** 转发 `{ action, payload }`。
+3. **MCP**：每个 action 对应**同名工具**；MCP 层通过本机 **`fetch` 调同端口的 `POST /command`**。兼容工具 **`execute_action`** 转发 `{ action, payload }`。  
+   **在 Cursor 等 MCP 客户端里**：全部能力**已由 MCP 直接暴露**（工具列表 + 工作区 **`mcps/<server>/tools/*.json`**），**不必**再调 HTTP **仅为了查看有哪些 action**。
 
 入口：`source/main.ts`（`load`/`unload`）。HTTP 与 MCP 挂载：`source/mcp-host.ts`。指令分发：`source/post-command.ts`。工具元数据：`source/actions-schema.ts`（`getActionsInfo()`）。
 
@@ -41,9 +42,9 @@ flowchart LR
 | **组件** | `add_component`、`instantiate_prefab`、`create_prefab` |
 | **资源** | `query_assets`、`query_asset_info`、`refresh_assets`、`reimport_asset`、`create_asset`、`delete_asset`、`copy_asset`、`move_asset`、`open_asset`、`save_asset`、`clear_asset`、`query_asset_dependencies`、`query_asset_users` |
 | **项目** | `query_project_config`、`set_project_config`、`save_project`、`build_project` |
-| **编辑器** | `ping`、`list_actions`、`get_console_logs`、`clear_console` / `clear_console_logs` |
+| **编辑器** | `ping`、`get_console_logs`、`clear_console` / `clear_console_logs` |
 
-完整名称、说明与 `payload_schema` 始终以 **`GET http://127.0.0.1:<CC_MCP_PORT>/actions`**（默认 **18888**，或 `list_actions` 指令）为准。
+**契约查阅**：**MCP 用户**以客户端工具列表与工作区 **`mcps/user-cocos-copilot/tools/*.json`** 为准；**纯 HTTP / 脚本**调用 `POST /command` 时，可用 **`GET http://127.0.0.1:<CC_MCP_PORT>/actions`**（默认 **18888**）拉取同一份元数据。
 
 ---
 
@@ -206,7 +207,7 @@ MCP 端点由 **Creator 内的扩展进程**提供（与 `POST /command` 同一 
 
 ## 文档
 
-- [使用与验证说明 (TESTING.md)](docs/TESTING.md) — 可能滞后于当前桥接；**以 `GET /actions` 为准**。
+- [使用与验证说明 (TESTING.md)](docs/TESTING.md) — 可能滞后于当前桥接；**MCP 用户以 `mcps/.../tools/*.json` 为准**，纯 HTTP 集成可 **`GET /actions`**。
 - [上架 Cocos 商城 (STORE.md)](docs/STORE.md) — 打包与商店提交
 
 ---
