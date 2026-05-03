@@ -126,7 +126,7 @@ export function getActionsInfo(): {
       {
         name: "add_component",
         description:
-          "Attach a component to a node. Engine: pass cc.* (e.g. cc.Sprite). Custom TS/JS: pass script asset uuid, project path (assets/.../Foo.ts or db://...), or a unique class/file basename matching Foo.ts / Foo.js under assets (bridge resolves to script uuid before create-component).",
+          "Attach a component to a node. Engine: pass cc.* (e.g. cc.Sprite). Custom TS/JS: pass script asset uuid, project path (assets/.../Foo.ts or db://...), or a unique basename for Foo.ts/.js under assets. After create-component the bridge re-queries the node: if the dump shows no new component (or script uuid not referenced), returns status error—custom scripts must compile and extend Component. Use skip_verify=true only as an escape hatch.",
         payload_schema: {
           uuid: { type: "string", required: true, description: "Target node UUID" },
           componentName: {
@@ -135,8 +135,28 @@ export function getActionsInfo(): {
             description:
               "cc.* for built-ins; or script uuid; or assets/.../MyScript.ts; or unique MyScript matching a single MyScript.ts/.js (ambiguous basenames return an error listing paths)",
           },
+          skip_verify: {
+            type: "boolean",
+            required: false,
+            description: "If true, skip post-create dump verification (legacy behavior; not recommended)",
+          },
         },
         example_request: { action: "add_component", payload: { uuid: "<uuid>", componentName: "cc.Sprite" } },
+      },
+      {
+        name: "remove_component",
+        description:
+          "Remove one component from a node using scene.remove-component. Pass componentUuid from query_node dump (component instance id), or node uuid + componentIndex (0-based). Prefer undo in editor for complex cases.",
+        payload_schema: {
+          uuid: { type: "string", required: false, description: "Node UUID (required when using componentIndex)" },
+          componentIndex: { type: "number", required: false, description: "0-based index in node __comps__ list" },
+          componentUuid: {
+            type: "string",
+            required: false,
+            description: "Component instance UUID from serialized dump (alternative to uuid + componentIndex)",
+          },
+        },
+        example_request: { action: "remove_component", payload: { uuid: "<node-uuid>", componentIndex: 2 } },
       },
       {
         name: "query_node",
@@ -148,9 +168,16 @@ export function getActionsInfo(): {
       },
       {
         name: "query_tree",
-        description: "Return the full node hierarchy of the active scene",
-        payload_schema: {},
-        example_request: { action: "query_tree" },
+        description:
+          "Return the full node hierarchy of the active scene. Optional scene_asset_uuid: opens that .scene asset first (same as open_scene), then queries the tree—editor active scene changes; response includes scene_opened when used.",
+        payload_schema: {
+          scene_asset_uuid: {
+            type: "string",
+            required: false,
+            description: "Scene asset UUID; if set, calls open-scene before query-node-tree",
+          },
+        },
+        example_request: { action: "query_tree", payload: {} },
       },
       {
         name: "query_node_info",
@@ -163,7 +190,8 @@ export function getActionsInfo(): {
       },
       {
         name: "query_node_inspector",
-        description: "List every settable property for the node and its components (path, type, current value), aligned with the Inspector; pass each path to update_node to edit",
+        description:
+          "List settable properties from the serialized dump: node keys plus each component’s type (via __type__/type like query_tree) and properties under value/__value__ when present; paths are suitable for update_node",
         payload_schema: {
           uuid: { type: "string", required: true, description: "Node UUID" },
           includeDump: { type: "boolean", required: false, description: "When true, attach the full engine dump as well" },
@@ -184,7 +212,7 @@ export function getActionsInfo(): {
       {
         name: "save_project",
         description:
-          "Save the active scene to disk (snapshot then persist). Uses an explicit path only—no Save-As dialog. Omit name and path to write db://assets/scenes/main.scene (automation default).",
+          "Save the active scene to disk (snapshot then persist). No Save-As dialog. With no path/name: prefers last MCP open_scene / query_tree(scene_asset_uuid) target, then editor scene Selection if available, else assets/scenes/main.scene (response includes implicit_save_source).",
         payload_schema: {
           path: {
             type: "string",
@@ -335,10 +363,18 @@ export function getActionsInfo(): {
         },
       },
       {
+        name: "list_project_config_packages",
+        description:
+          "Return a static list of common Editor project query-config package ids (engine, project, builder, …); not exhaustive for every Creator version. Use query_project_config with key for each package you need.",
+        payload_schema: {},
+        example_request: { action: "list_project_config_packages" },
+      },
+      {
         name: "query_project_config",
-        description: "Read a project settings package (e.g. engine, project, builder, packages)",
+        description:
+          "Read one project settings package; key is required (Editor Message API). See list_project_config_packages for common keys.",
         payload_schema: {
-          key: { type: "string", required: true, description: "Settings package id (Editor.Project API key)" },
+          key: { type: "string", required: true, description: "Settings package id (required); try list_project_config_packages" },
           path: { type: "string", required: false, description: "Dot or slash path inside the package; omit to return the whole object" },
         },
         example_request: { action: "query_project_config", payload: { key: "engine" } },
@@ -606,6 +642,80 @@ export function getActionsInfo(): {
           platform: { type: "string", required: false, description: "Build template name; default web-mobile" }
         },
         example_request: { action: "build_project", payload: { platform: "web-mobile" } }
+      },
+      {
+        name: "query_prefabs",
+        description:
+          "List project .prefab assets via asset-db (same data shape as query_assets with extname .prefab). Optional glob pattern and limit.",
+        payload_schema: {
+          pattern: {
+            type: "string",
+            required: false,
+            description: "Optional glob, e.g. db://assets/prefabs/**",
+          },
+          limit: { type: "number", required: false, description: "Max rows; default all returned by engine, capped at 2000 when set" },
+        },
+        example_request: { action: "query_prefabs", payload: { pattern: "db://assets/prefabs/**", limit: 100 } },
+      },
+      {
+        name: "query_prefab",
+        description:
+          "Read one prefab asset: validates type is Prefab, returns query-asset-info payload. Optional dependency / user lists (same as query_asset_dependencies / query_asset_users).",
+        payload_schema: {
+          prefabUuid: { type: "string", required: false, description: "Prefab asset uuid (alias: assetUuid)" },
+          assetUuid: { type: "string", required: false, description: "Same as prefabUuid" },
+          path: { type: "string", required: false, description: "Project path or db:// URL to the .prefab" },
+          prefabPath: { type: "string", required: false, description: "Alias of path" },
+          include_dependencies: {
+            type: "boolean",
+            required: false,
+            description: "When true, include dependencies array",
+          },
+          dep_type: {
+            type: "string",
+            required: false,
+            description: "asset | script | all when include_dependencies (default asset)",
+          },
+          include_users: {
+            type: "boolean",
+            required: false,
+            description: "When true, include referencing assets",
+          },
+          users_type: {
+            type: "string",
+            required: false,
+            description: "asset | script | all when include_users (default asset)",
+          },
+        },
+        example_request: { action: "query_prefab", payload: { prefabPath: "assets/prefabs/Hero.prefab", include_dependencies: true } },
+      },
+      {
+        name: "update_prefab",
+        description:
+          "Overwrite an existing .prefab from the current scene subtree rooted at uuid/nodeUuid (scene create-prefab to same asset url). Target prefab must already exist; use create_prefab for new files.",
+        payload_schema: {
+          uuid: { type: "string", required: false, description: "Hierarchy root node UUID to serialize (or nodeUuid)" },
+          nodeUuid: { type: "string", required: false, description: "Alias of uuid" },
+          prefabUuid: { type: "string", required: false, description: "Existing prefab asset uuid to overwrite" },
+          prefabPath: { type: "string", required: false, description: "Existing .prefab path or db:// URL" },
+          targetPath: { type: "string", required: false, description: "Alias of prefabPath" },
+        },
+        example_request: {
+          action: "update_prefab",
+          payload: { uuid: "<node-uuid>", prefabPath: "assets/prefabs/Hero.prefab" },
+        },
+      },
+      {
+        name: "delete_prefab",
+        description:
+          "Delete a .prefab asset after validating its type (prefer over delete_asset when you want a Prefab-only guard).",
+        payload_schema: {
+          prefabUuid: { type: "string", required: false, description: "Prefab asset uuid (alias: assetUuid)" },
+          assetUuid: { type: "string", required: false, description: "Same as prefabUuid" },
+          path: { type: "string", required: false, description: "Path or db:// to .prefab" },
+          prefabPath: { type: "string", required: false, description: "Alias of path" },
+        },
+        example_request: { action: "delete_prefab", payload: { prefabUuid: "<prefab-asset-uuid>" } },
       },
       {
         name: "create_prefab",

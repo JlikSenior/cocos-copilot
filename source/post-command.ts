@@ -20,9 +20,38 @@ import {
   queryEditorContextMcp,
   resolveAssetLocationForMcp,
   resolveComponentForAddComponent,
+  verifyCreateComponentEffect,
+  normalizeNodeCompsArray,
+  extractComponentInstanceUuid,
+  PROJECT_CONFIG_PACKAGE_KEYS,
 } from "./utils";
 
 let mcpBridgeVersionCache: string | undefined;
+/** Last scene opened via MCP open_scene / query_tree(scene_asset_uuid); drives save_project implicit target. */
+let lastOpenedSceneAssetUuid: string | undefined;
+let lastOpenedSceneDbUrl: string | undefined;
+
+async function resolveImplicitSaveSceneDbUrl(): Promise<{ dbUrl: string; source: string } | null> {
+  if (lastOpenedSceneDbUrl && lastOpenedSceneDbUrl.startsWith("db://")) {
+    return { dbUrl: lastOpenedSceneDbUrl, source: "last_open_scene_mcp" };
+  }
+  try {
+    const sel = Editor.Selection.getSelected("scene");
+    const id = Array.isArray(sel) && sel.length ? String(sel[0]).trim() : "";
+    if (id) {
+      const url = (await Editor.Message.request("asset-db", "query-url", id)) as string | null;
+      if (url && url.startsWith("db://")) return { dbUrl: url, source: "editor_selection_scene" };
+    }
+  } catch (_) {}
+  try {
+    const last = Editor.Selection.getLastSelected("scene");
+    if (typeof last === "string" && last.trim()) {
+      const url = (await Editor.Message.request("asset-db", "query-url", last.trim())) as string | null;
+      if (url && url.startsWith("db://")) return { dbUrl: url, source: "editor_last_selected_scene" };
+    }
+  } catch (_) {}
+  return null;
+}
 function getMcpBridgeVersion(): string {
   if (mcpBridgeVersionCache) return mcpBridgeVersionCache;
   try {
@@ -58,6 +87,81 @@ async function assertLooksLikePrefabAsset(uuid: string): Promise<void> {
   } catch (e: any) {
     if (e?.message?.includes("not a Prefab")) throw e;
   }
+}
+
+/**
+ * Prefab asset reference for query/delete (do not use node uuid here).
+ * Accepts prefabUuid / assetUuid, or path / prefabPath / assetPath.
+ */
+function resolvePrefabRefPayload(payload: Record<string, any>): string {
+  const u =
+    payload.prefabUuid ??
+    payload.prefab_uuid ??
+    payload.assetUuid ??
+    payload.asset_uuid;
+  const p = payload.prefabPath ?? payload.prefab_path ?? payload.path ?? payload.assetPath;
+  if (u != null && String(u).trim()) return String(u).trim();
+  if (p != null && String(p).trim()) return String(p).trim();
+  throw new Error("Missing prefab reference: prefabUuid (or assetUuid), or path / prefabPath");
+}
+
+/** Existing prefab target for update_prefab (node uuid lives in uuid / nodeUuid). */
+function resolvePrefabTargetForUpdate(payload: Record<string, any>): string {
+  const u = payload.prefabUuid ?? payload.prefab_uuid ?? payload.targetPrefabUuid ?? payload.target_prefab_uuid;
+  const p =
+    payload.prefabPath ??
+    payload.prefab_path ??
+    payload.targetPath ??
+    payload.target_path ??
+    payload.target_prefab_path;
+  if (u != null && String(u).trim()) return String(u).trim();
+  if (p != null && String(p).trim()) return String(p).trim();
+  throw new Error("Missing prefab target: prefabUuid or prefabPath / targetPath for the existing .prefab asset");
+}
+
+async function queryPrefabAssetStrict(ref: string): Promise<{ uuid: string; info: Record<string, unknown> }> {
+  const r = toAssetDbUrlIfPathLike(ref);
+  const info = (await Editor.Message.request("asset-db", "query-asset-info", r)) as Record<string, unknown> | null;
+  if (!info || typeof info !== "object") throw new Error("Prefab asset not found");
+  const uuid = String((info as any).uuid ?? (info as any).__uuid__ ?? "").trim();
+  if (!uuid) throw new Error("Prefab asset has no uuid");
+  const t = String((info as any).type ?? (info as any).ctor ?? "").trim();
+  if (!t || !/prefab/i.test(t)) {
+    throw new Error(`Asset is not a Prefab (type=${t || "unknown"})`);
+  }
+  return { uuid, info };
+}
+
+function prefabDbUrlFromAssetInfo(info: Record<string, unknown>, fallbackRef: string): string {
+  const url = info.url != null ? String(info.url) : "";
+  if (url.startsWith("db://")) return url;
+  const p = info.path != null ? String(info.path).replace(/\\/g, "/") : "";
+  if (p.startsWith("db://")) return p;
+  if (p.startsWith("assets/")) return toAssetDbUrl(p);
+  return fallbackRef.startsWith("db://") ? fallbackRef : toAssetDbUrlIfPathLike(fallbackRef);
+}
+
+async function createPrefabFromNodeCore(nodeUuid: string, savePathInput: string): Promise<{ dbUrl: string; assetInfo: unknown }> {
+  let savePath = savePathInput.trim().replace(/\\/g, "/");
+  if (!savePath.endsWith(".prefab")) savePath += ".prefab";
+  const dbUrl = savePath.startsWith("db://") ? savePath : toAssetDbUrl(savePath);
+  let assetInfo: unknown;
+  try {
+    assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, dbUrl);
+  } catch (errDb: any) {
+    try {
+      assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, savePath);
+    } catch {
+      throw errDb;
+    }
+  }
+  try {
+    const folder = dbUrl.replace(/\/[^/]+$/, "");
+    if (folder.startsWith("db://") && folder.length > "db://x".length) {
+      await Editor.Message.request("asset-db", "refresh-asset", folder);
+    }
+  } catch (_) {}
+  return { dbUrl, assetInfo };
 }
 
 /** Try Creator editor create-node option shapes for “drop prefab in hierarchy”. */
@@ -518,11 +622,40 @@ export async function dispatchPostCommand(
                   return;
                 }
               }
+              const skipVerify = payload.skip_verify === true;
+              const beforeDump = skipVerify ? null : await Editor.Message.request("scene", "query-node", nodeUuid);
               await Editor.Message.request("scene", "create-component", {
                 uuid: nodeUuid,
                 component: compName,
               });
               notifySceneNodeChanged(nodeUuid);
+              if (!skipVerify && beforeDump != null) {
+                const afterDump = await Editor.Message.request("scene", "query-node", nodeUuid);
+                const check = verifyCreateComponentEffect(
+                  beforeDump,
+                  afterDump,
+                  compName,
+                  resolvedFrom,
+                );
+                if (!check.ok) {
+                  res.writeHead(200);
+                  res.end(
+                    JSON.stringify({
+                      status: "error",
+                      action: "add_component",
+                      message: check.reason,
+                      reason: "component_not_visible_in_scene_dump",
+                      set_status: "failed",
+                      componentCountBefore: check.componentCountBefore,
+                      componentCountAfter: check.componentCountAfter,
+                      create_component_arg: compName,
+                      resolved_from: resolvedFrom,
+                      hint: "Fix compilation / script extends Component / uuid; or pass skip_verify=true to force legacy success (not recommended). query_node_info(__comps__) and get_console_error_summary.",
+                    }),
+                  );
+                  return;
+                }
+              }
               res.writeHead(200);
               res.end(
                 JSON.stringify({
@@ -534,6 +667,7 @@ export async function dispatchPostCommand(
                     : resolvedFrom !== "engine"
                       ? { resolved_from: resolvedFrom }
                       : {}),
+                  ...(skipVerify ? { skip_verify: true } : {}),
                 }),
               );
             } catch (err: any) {
@@ -543,6 +677,43 @@ export async function dispatchPostCommand(
                 return;
               }
               sendErrorRes(res, `Add component failed (scripts may still be compiling): ${msg}`);
+            }
+            return;
+          }
+
+          // --- remove_component (Editor scene.remove-component uses component instance uuid) ---
+          if (action === "remove_component") {
+            try {
+              const nodeUuid = (payload.uuid ?? payload.nodeUuid ?? "").toString().trim();
+              const componentUuid = payload.componentUuid != null ? String(payload.componentUuid).trim() : "";
+              const componentIndex =
+                payload.componentIndex !== undefined && payload.componentIndex !== null
+                  ? Math.floor(Number(payload.componentIndex))
+                  : undefined;
+              let instanceUuid = componentUuid;
+              if (!instanceUuid) {
+                if (!nodeUuid) throw new Error("Missing uuid (node)");
+                if (componentIndex === undefined || Number.isNaN(componentIndex)) {
+                  throw new Error("Provide componentUuid (from query_node dump) or componentIndex (0-based)");
+                }
+                const dump = await Editor.Message.request("scene", "query-node", nodeUuid) as any;
+                const comps = normalizeNodeCompsArray(dump);
+                if (componentIndex < 0 || componentIndex >= comps.length) {
+                  throw new Error(`componentIndex ${componentIndex} out of range (${comps.length} components)`);
+                }
+                instanceUuid = extractComponentInstanceUuid(comps[componentIndex]) || "";
+                if (!instanceUuid) {
+                  throw new Error(
+                    "Could not read component instance uuid from dump; pass componentUuid from query_node_info __comps__ entry",
+                  );
+                }
+              }
+              await Editor.Message.request("scene", "remove-component", { uuid: instanceUuid });
+              if (nodeUuid) notifySceneNodeChanged(nodeUuid);
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", message: "Component removed", componentUuid: instanceUuid }));
+            } catch (err: any) {
+              sendErrorRes(res, `remove_component failed: ${err.message}`);
             }
             return;
           }
@@ -576,9 +747,35 @@ export async function dispatchPostCommand(
           // --- 6. Full scene tree ---
           if (action === "query_tree") {
             try {
+              const sceneAssetUuid =
+                payload.scene_asset_uuid != null ? String(payload.scene_asset_uuid).trim() : "";
+              let sceneOpened: string | undefined;
+              if (sceneAssetUuid) {
+                await Editor.Message.request("scene", "open-scene", sceneAssetUuid);
+                lastOpenedSceneAssetUuid = sceneAssetUuid;
+                try {
+                  lastOpenedSceneDbUrl =
+                    ((await Editor.Message.request("asset-db", "query-url", sceneAssetUuid)) as string | null) ||
+                    undefined;
+                } catch {
+                  lastOpenedSceneDbUrl = undefined;
+                }
+                sceneOpened = sceneAssetUuid;
+              }
               const tree = await Editor.Message.request("scene", "query-node-tree");
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", tree }));
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  tree,
+                  ...(sceneOpened
+                    ? {
+                        scene_opened: sceneOpened,
+                        hint: "scene_asset_uuid triggers open-scene first; the editor active scene is now this asset.",
+                      }
+                    : {}),
+                }),
+              );
             } catch (err: any) {
               sendErrorRes(res, `Get scene tree failed: ${err.message}`);
             }
@@ -911,9 +1108,17 @@ export async function dispatchPostCommand(
           if (action === "open_scene") {
             try {
               if (!payload.uuid) throw new Error("Missing scene uuid");
-              await Editor.Message.request("scene", "open-scene", payload.uuid);
+              const sid = String(payload.uuid).trim();
+              await Editor.Message.request("scene", "open-scene", sid);
+              lastOpenedSceneAssetUuid = sid;
+              try {
+                lastOpenedSceneDbUrl =
+                  ((await Editor.Message.request("asset-db", "query-url", sid)) as string | null) || undefined;
+              } catch {
+                lastOpenedSceneDbUrl = undefined;
+              }
               res.writeHead(200);
-              res.end(JSON.stringify({ status: "success", message: "Scene opened" }));
+              res.end(JSON.stringify({ status: "success", message: "Scene opened", scene_asset_uuid: sid }));
             } catch (err: any) {
               sendErrorRes(res, `open_scene failed: ${err.message}`);
             }
@@ -1282,11 +1487,28 @@ export async function dispatchPostCommand(
             return;
           }
 
+          // --- List known project config package keys (static; use query_project_config per key) ---
+          if (action === "list_project_config_packages") {
+            res.writeHead(200);
+            res.end(
+              JSON.stringify({
+                status: "success",
+                packages: [...PROJECT_CONFIG_PACKAGE_KEYS],
+                hint: "Call query_project_config with payload.key set to one package id; path optional for subtree.",
+              }),
+            );
+            return;
+          }
+
           // --- Read project config ---
           if (action === "query_project_config") {
             try {
               const key = payload.key != null ? String(payload.key).trim() : "";
-              if (!key) throw new Error("Missing key");
+              if (!key) {
+                throw new Error(
+                  "Missing key (required). Use list_project_config_packages for common package ids, then query_project_config per key.",
+                );
+              }
               const path = payload.path != null ? String(payload.path).trim() : undefined;
               const result = await Editor.Message.request(
                 "project",
@@ -1339,7 +1561,7 @@ export async function dispatchPostCommand(
               } catch (_) {}
 
               let savePathRel: string;
-              let usedDefaultPath = false;
+              let implicitSaveSource: string | undefined;
 
               if (payload.path && typeof payload.path === "string") {
                 const p = payload.path.trim().replace(/\\/g, "/");
@@ -1352,8 +1574,14 @@ export async function dispatchPostCommand(
                 const name = (payload.name as string).trim().replace(/\.scene$/i, "");
                 savePathRel = `assets/scenes/${name}.scene`;
               } else {
-                savePathRel = "assets/scenes/main.scene";
-                usedDefaultPath = true;
+                const implicit = await resolveImplicitSaveSceneDbUrl();
+                if (implicit) {
+                  savePathRel = implicit.dbUrl.replace(/^db:\/\//, "");
+                  implicitSaveSource = implicit.source;
+                } else {
+                  savePathRel = "assets/scenes/main.scene";
+                  implicitSaveSource = "main_scene_fallback";
+                }
               }
 
               const dbUrl = savePathRel.startsWith("db://") ? savePathRel : toAssetDbUrl(savePathRel);
@@ -1385,18 +1613,21 @@ export async function dispatchPostCommand(
               res.writeHead(200);
               res.end(JSON.stringify({
                 status: "success",
-                message: usedDefaultPath
-                  ? `Scene saved to ${dbUrl} (no name/path given; default for headless/MCP — pass name or path to choose another file)`
-                  : `Scene saved to ${dbUrl}`,
+                message:
+                  implicitSaveSource === "main_scene_fallback"
+                    ? `Scene saved to ${dbUrl} (no path/name; no MCP open_scene / editor scene selection — fell back to assets/scenes/main.scene; pass path or name to be explicit)`
+                    : implicitSaveSource
+                      ? `Scene saved to ${dbUrl} (implicit target: ${implicitSaveSource})`
+                      : `Scene saved to ${dbUrl}`,
                 path: result ?? dbUrl,
                 save_url: dbUrl,
-                ...(usedDefaultPath ? { used_default_path: true } : {}),
+                ...(implicitSaveSource ? { implicit_save_source: implicitSaveSource } : {}),
               }));
             } catch (err: any) {
               sendErrorRes(res, `save_project failed: ${err.message}`, 200, {
                 action: "save_project",
                 set_status: "failed",
-                hint: "Pass path (e.g. assets/scenes/My.scene) or name (saved as assets/scenes/<name>.scene). Ensure folder assets/scenes exists or create it via create_asset.",
+                hint: "Pass path (e.g. db://assets/scenes/Hub.scene or assets/scenes/My.scene) or name. With no path/name, bridge saves last MCP open_scene / editor scene selection when available, else main.scene.",
               });
             }
             return;
@@ -1777,6 +2008,115 @@ export async function dispatchPostCommand(
             return;
           }
 
+          // --- List prefab assets ---
+          if (action === "query_prefabs") {
+            try {
+              const options: Record<string, unknown> = { extname: [".prefab"] };
+              if (payload.pattern != null && String(payload.pattern).trim()) {
+                options.pattern = String(payload.pattern).trim();
+              }
+              let list = (await Editor.Message.request("asset-db", "query-assets", options)) as unknown[];
+              if (!Array.isArray(list)) list = [];
+              const lim =
+                typeof payload.limit === "number" && payload.limit > 0 ? Math.min(2000, Math.floor(payload.limit)) : undefined;
+              if (lim !== undefined) list = list.slice(0, lim);
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", prefabs: list, count: list.length }));
+            } catch (err: any) {
+              sendErrorRes(res, `query_prefabs failed: ${err.message}`);
+            }
+            return;
+          }
+
+          // --- Read one prefab asset (metadata + optional deps/users) ---
+          if (action === "query_prefab") {
+            try {
+              const ref = resolvePrefabRefPayload(payload);
+              const { uuid, info } = await queryPrefabAssetStrict(ref);
+              const out: Record<string, unknown> = { uuid, asset: info };
+              if (payload.include_dependencies === true) {
+                try {
+                  out.dependencies = await Editor.Message.request(
+                    "asset-db",
+                    "query-asset-dependencies",
+                    uuid,
+                    payload.dep_type != null ? String(payload.dep_type).trim() : "asset",
+                  );
+                } catch {
+                  out.dependencies = undefined;
+                }
+              }
+              if (payload.include_users === true) {
+                try {
+                  out.users = await Editor.Message.request(
+                    "asset-db",
+                    "query-asset-users",
+                    uuid,
+                    payload.users_type != null ? String(payload.users_type).trim() : "asset",
+                  );
+                } catch {
+                  out.users = undefined;
+                }
+              }
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", ...out }));
+            } catch (err: any) {
+              sendErrorRes(res, `query_prefab failed: ${err.message}`);
+            }
+            return;
+          }
+
+          // --- Update existing prefab from scene node (overwrite serialized prefab) ---
+          if (action === "update_prefab") {
+            try {
+              const nodeUuid =
+                payload.uuid != null
+                  ? String(payload.uuid).trim()
+                  : payload.nodeUuid != null
+                    ? String(payload.nodeUuid).trim()
+                    : payload.node_uuid != null
+                      ? String(payload.node_uuid).trim()
+                      : "";
+              if (!nodeUuid) throw new Error("Missing source node: pass uuid or nodeUuid (from query_tree)");
+              const targetRef = resolvePrefabTargetForUpdate(payload);
+              const { info } = await queryPrefabAssetStrict(targetRef);
+              const dbUrl = prefabDbUrlFromAssetInfo(info, targetRef);
+              const { dbUrl: savedUrl, assetInfo } = await createPrefabFromNodeCore(nodeUuid, dbUrl);
+              res.writeHead(200);
+              res.end(
+                JSON.stringify({
+                  status: "success",
+                  message: `Prefab updated from node: ${savedUrl}`,
+                  path: savedUrl,
+                  asset: assetInfo,
+                  hint: "Call save_project if the edited scene should be persisted.",
+                }),
+              );
+            } catch (err: any) {
+              sendErrorRes(res, `update_prefab failed: ${err.message}`, 200, {
+                action: "update_prefab",
+                set_status: "failed",
+                hint: "Target must be an existing .prefab (uuid or path). Node must be the hierarchy subtree root to serialize.",
+              });
+            }
+            return;
+          }
+
+          // --- Delete prefab asset (validated type) ---
+          if (action === "delete_prefab") {
+            try {
+              const ref = resolvePrefabRefPayload(payload);
+              const { uuid } = await queryPrefabAssetStrict(ref);
+              const delRef = toAssetDbUrlIfPathLike(uuid);
+              const result = await Editor.Message.request("asset-db", "delete-asset", delRef);
+              res.writeHead(200);
+              res.end(JSON.stringify({ status: "success", message: "Prefab deleted", uuid, asset: result }));
+            } catch (err: any) {
+              sendErrorRes(res, `delete_prefab failed: ${err.message}`);
+            }
+            return;
+          }
+
           // --- Create prefab from node ---
           if (action === "create_prefab") {
             try {
@@ -1797,30 +2137,7 @@ export async function dispatchPostCommand(
                 throw new Error("Missing source node: pass uuid or nodeUuid (from query_tree / query_node)");
               }
 
-              savePath = savePath.replace(/\\/g, "/");
-              if (!savePath.endsWith(".prefab")) {
-                savePath += ".prefab";
-              }
-
-              const dbUrl = savePath.startsWith("db://") ? savePath : toAssetDbUrl(savePath);
-
-              let assetInfo: unknown;
-              try {
-                assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, dbUrl);
-              } catch (errDb: any) {
-                try {
-                  assetInfo = await Editor.Message.request("scene", "create-prefab", nodeUuid, savePath);
-                } catch {
-                  throw errDb;
-                }
-              }
-
-              try {
-                const folder = dbUrl.replace(/\/[^/]+$/, "");
-                if (folder.startsWith("db://") && folder.length > "db://x".length) {
-                  await Editor.Message.request("asset-db", "refresh-asset", folder);
-                }
-              } catch (_) {}
+              const { dbUrl, assetInfo } = await createPrefabFromNodeCore(nodeUuid, savePath);
 
               res.writeHead(200);
               res.end(

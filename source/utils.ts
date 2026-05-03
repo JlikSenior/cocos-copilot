@@ -707,6 +707,153 @@ export function resolveComponentPropertyPath(
   };
 }
 
+/** Normalize __comps__ to an array (numeric keys or legacy array). */
+export function normalizeNodeCompsArray(nodeDump: any): any[] {
+  let comps = nodeDump?.__comps__;
+  if (!comps) return [];
+  if (Array.isArray(comps)) return comps;
+  if (typeof comps === "object") {
+    return Object.keys(comps)
+      .filter((k) => /^\d+$/.test(k))
+      .sort((a, b) => parseInt(a, 10) - parseInt(b, 10))
+      .map((k) => (comps as Record<string, unknown>)[k]);
+  }
+  return [];
+}
+
+/** Component instance uuid for Editor scene.remove-component (from serialized dump). */
+export function extractComponentInstanceUuid(comp: any): string | null {
+  if (!comp || typeof comp !== "object") return null;
+  const readUuid = (x: unknown): string | null => {
+    if (x == null) return null;
+    if (typeof x === "string" && x.trim().length >= 8) return x.trim();
+    if (typeof x === "object" && x !== null && "value" in x) return readUuid((x as { value: unknown }).value);
+    return null;
+  };
+  const vo = comp.__value__ ?? comp.value;
+  if (vo && typeof vo === "object" && "uuid" in vo) {
+    const u = readUuid((vo as { uuid: unknown }).uuid);
+    if (u) return u;
+  }
+  if ("uuid" in comp) return readUuid((comp as { uuid: unknown }).uuid);
+  return null;
+}
+
+function dumpReferencesScriptAssetUuid(comp: unknown, scriptUuid: string): boolean {
+  const needle = scriptUuid.trim();
+  const walk = (obj: unknown): boolean => {
+    if (obj == null) return false;
+    if (typeof obj === "string") return obj === needle || obj.includes(needle);
+    if (typeof obj !== "object") return false;
+    if (Array.isArray(obj)) return obj.some(walk);
+    const o = obj as Record<string, unknown>;
+    if (typeof o.__uuid__ === "string" && (o.__uuid__ === needle || o.__uuid__.startsWith(needle))) return true;
+    for (const k of Object.keys(o)) {
+      if (walk(o[k])) return true;
+    }
+    return false;
+  };
+  return walk(comp);
+}
+
+/**
+ * After scene.create-component, confirm the node dump actually gained a matching component.
+ * Surfaces silent failures where the engine accepts the call but TS scripts are not yet compiled / not attached.
+ */
+export function verifyCreateComponentEffect(
+  beforeDump: any,
+  afterDump: any,
+  createArg: string,
+  resolvedFrom: "engine" | "script_path" | "script_uuid" | "script_classname",
+): {
+  ok: boolean;
+  reason?: string;
+  componentCountBefore: number;
+  componentCountAfter: number;
+} {
+  const before = normalizeNodeCompsArray(beforeDump);
+  const after = normalizeNodeCompsArray(afterDump);
+  const componentCountBefore = before.length;
+  const componentCountAfter = after.length;
+  if (componentCountAfter <= componentCountBefore) {
+    return {
+      ok: false,
+      componentCountBefore,
+      componentCountAfter,
+      reason:
+        "Scene dump shows no new component after create-component (count unchanged). Common causes: TypeScript still compiling, wrong script asset uuid, or engine rejected attach without throwing. Wait for compile finish, confirm uuid via query_assets / resolve_asset_location, check Console, then retry.",
+    };
+  }
+  if (resolvedFrom === "engine") {
+    const raw = createArg.trim();
+    const needle = raw.toLowerCase().replace(/^cc\./i, "");
+    const found = after.some((c) => {
+      const t = getCompType(c).toLowerCase();
+      return t.includes(needle) || t === raw.toLowerCase();
+    });
+    if (!found) {
+      return {
+        ok: false,
+        componentCountBefore,
+        componentCountAfter,
+        reason: `Component count increased but no dump type matches "${createArg}". Use query_node_info / query_tree to inspect __comps__.`,
+      };
+    }
+    return { ok: true, componentCountBefore, componentCountAfter };
+  }
+  const scriptUuid = createArg.trim();
+  const matched = after.some(
+    (c) => dumpReferencesScriptAssetUuid(c, scriptUuid) || getCompType(c).toLowerCase().includes(scriptUuid.toLowerCase()),
+  );
+  if (!matched) {
+    return {
+      ok: false,
+      componentCountBefore,
+      componentCountAfter,
+      reason: `Component count increased but no serialized reference to script asset uuid "${scriptUuid}" was found on the new/changed components. The script may not extend Component, failed to compile, or metadata is not ready—check Console and compilation.`,
+    };
+  }
+  return { ok: true, componentCountBefore, componentCountAfter };
+}
+
+/** Known Editor.Project query-config package ids (not exhaustive across Creator versions). */
+export const PROJECT_CONFIG_PACKAGE_KEYS: readonly string[] = [
+  "engine",
+  "project",
+  "builder",
+  "physics",
+  "physics-2d",
+  "physics-3d",
+  "animation",
+  "assets",
+  "layer",
+  "sorting",
+  "script",
+  "programming",
+  "customJointTextureLayouts",
+];
+
+function pushSerializedProp(
+  bucket: Array<{ name: string; path: string; type: string; value: unknown; setHint: string }>,
+  name: string,
+  enginePath: string,
+  propDump: unknown,
+): void {
+  if (!propDump || typeof propDump !== "object") return;
+  if (!("type" in propDump) || !("value" in propDump)) return;
+  const pd = propDump as { type: unknown; value: unknown };
+  const type = String(pd.type);
+  const value = pd.value;
+  const isAsset = value && typeof value === "object" && "__uuid__" in (value as object);
+  bucket.push({
+    name,
+    path: enginePath,
+    type,
+    value: isAsset ? (value as { __uuid__: string }).__uuid__ : value,
+    setHint: `update_node(uuid, path="${enginePath}", value=...)`,
+  });
+}
+
 /** WYSIWYG inspector summary from Cocos 3.x dump: node keys and __comps__.i.prop paths. */
 export function buildNodeInspectorSummary(dump: any, nodeUuid: string): {
   uuid: string;
@@ -724,45 +871,36 @@ export function buildNodeInspectorSummary(dump: any, nodeUuid: string): {
   for (const key of Object.keys(dump || {})) {
     if (key.startsWith("__")) continue;
     const propDump = dump[key];
-    if (propDump && typeof propDump === "object" && "type" in propDump && "value" in propDump) {
-      const type = String(propDump.type);
-      const value = propDump.value;
-      const isAsset = value && typeof value === "object" && "__uuid__" in value;
-      out.nodeProperties.push({
-        name: key,
-        path: key,
-        type,
-        value: isAsset ? (value as any).__uuid__ : value,
-        setHint: `update_node(uuid, path="${key}", value=...)`,
-      });
-    }
+    pushSerializedProp(out.nodeProperties, key, key, propDump);
   }
 
-  const comps = dump?.__comps__;
-  if (Array.isArray(comps)) {
-    comps.forEach((comp: any, index: number) => {
-      const compType = comp?.__type__ ?? "Unknown";
-      const compSummary = { index, type: String(compType), properties: [] as Array<{ name: string; path: string; type: string; value: unknown; setHint: string }> };
+  const comps = normalizeNodeCompsArray(dump);
+  comps.forEach((comp: any, index: number) => {
+    const compType = getCompType(comp) || String(comp?.__type__ ?? "Unknown");
+    const compSummary = {
+      index,
+      type: String(compType),
+      properties: [] as Array<{ name: string; path: string; type: string; value: unknown; setHint: string }>,
+    };
 
-      for (const key of Object.keys(comp || {})) {
+    const valueRoot = comp?.__value__ ?? comp?.value;
+    if (valueRoot && typeof valueRoot === "object" && !Array.isArray(valueRoot)) {
+      for (const key of Object.keys(valueRoot)) {
         if (key.startsWith("__")) continue;
-        const propDump = comp[key];
-        if (propDump && typeof propDump === "object" && "type" in propDump && "value" in propDump) {
-          const type = String(propDump.type);
-          const value = propDump.value;
-          const isAsset = value && typeof value === "object" && "__uuid__" in value;
-          const enginePath = `__comps__.${index}.${key}`;
-          compSummary.properties.push({
-            name: key,
-            path: enginePath,
-            type,
-            value: isAsset ? (value as any).__uuid__ : value,
-            setHint: `update_node(uuid, path="${enginePath}", value=...)`,
-          });
-        }
+        const propDump = valueRoot[key];
+        const enginePath = `__comps__.${index}.value.${key}`;
+        pushSerializedProp(compSummary.properties, key, enginePath, propDump);
       }
-      out.components.push(compSummary);
-    });
-  }
+    }
+
+    for (const key of Object.keys(comp || {})) {
+      if (key.startsWith("__")) continue;
+      if (key === "value" || key === "__value__") continue;
+      const propDump = comp[key];
+      const enginePath = `__comps__.${index}.${key}`;
+      pushSerializedProp(compSummary.properties, key, enginePath, propDump);
+    }
+    out.components.push(compSummary);
+  });
   return out;
 }
