@@ -1,5 +1,7 @@
 # Cocos Copilot
 
+Promoted on LINUX.DO: https://linux.do
+
 > MCP bridge for Cocos Creator. Allows calling a set of actions via MCP or HTTP inside the editor to drive scenes, assets, components and project settings for local automation and integration tools such as Cursor or HTTP scripts.
 
 ---
@@ -78,7 +80,12 @@ npm run build
 
 ## Author and license
 Author: Jlik
-License: free to use and modify; when distributing, follow Cocos Creator extension terms.
+License: MIT — see LICENSE file in repository root for details.
+
+---
+
+## Community / LINUX.DO
+This project is promoted on the LINUX.DO community: https://linux.do
 
 ---
 
