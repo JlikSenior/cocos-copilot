@@ -86,9 +86,13 @@ npm run build
 
 ## 作者与许可
 作者：Jlik
-许可：可自由使用与修改，分发时请遵循 Cocos Creator 扩展条款。
+许可：MIT — 详情请参见仓库根目录的 LICENSE 文件。
 
 ---
 
 ## 贡献与问题
 通过 GitHub Issues 提交问题或建议。如果在 LINUX.DO 分享项目，请附上仓库链接并截图社区开源声明。
+
+---
+
+本项目已在 LINUX.DO 社区做开源推广： https://linux.do
