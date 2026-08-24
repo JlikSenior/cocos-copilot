@@ -1,6 +1,6 @@
 # Cocos Copilot
 
-Promoted on LINUX.DO: https://linux.do
+[![Promoted on LINUX.DO](https://img.shields.io/badge/Promoted-LINUX.DO-blue)](https://linux.do)
 
 > MCP bridge for Cocos Creator. Allows calling a set of actions via MCP or HTTP inside the editor to drive scenes, assets, components and project settings for local automation and integration tools such as Cursor or HTTP scripts.
 
