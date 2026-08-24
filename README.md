@@ -86,10 +86,5 @@ License: MIT — see LICENSE file in repository root for details.
 
 ---
 
-## Community / LINUX.DO
+## Community
 This project is promoted on the LINUX.DO community: https://linux.do
-
----
-
-## Contributing and issues
-File issues or suggestions via GitHub Issues. If you share this project on LINUX.DO, include the repository link and a screenshot of the community declaration above.
