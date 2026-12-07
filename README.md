@@ -15,14 +15,16 @@ This extension starts a local HTTP + MCP service inside the Cocos Creator editor
 - POST /command — invoke a named action: { "action": string, "payload"?: object }
 - /mcp — Streamable HTTP MCP endpoint for MCP clients such as Cursor
 
-Each action is exposed as a tool in MCP and is implemented by calling the Editor API. The repository contains TypeScript source; the built extension entry point is dist/main.js.
+Each action is exposed as a tool in MCP and is implemented by calling the Editor API. The repository contains TypeScript source; the built extension entry point is dist/main.js, which is bundled into a single self-contained file — the shipped extension needs no `npm install` and ships no `node_modules`.
+
+The current build exposes 57 actions; `GET /actions` on a running editor is the authoritative list.
 
 ---
 
 ## Limitations and security notes
-- The service binds to 127.0.0.1 by default and is intended for local automation only.
-- The Command API does not enforce authToken checks; treat this bridge as trusted local automation and do not expose the port to untrusted networks.
-- There is a legacy MCP implementation under source/mcp/ that is not wired into the main entry point. You can ignore that directory unless you intend to integrate it yourself.
+- The service binds to 127.0.0.1 only and is intended for local automation.
+- Optional shared secret: set `CC_MCP_TOKEN` before starting the editor to require a credential on every state-changing request. Clients may send `Authorization: Bearer <token>`, or `?token=<token>` for tools that cannot set headers. Read-only `GET /health` and `GET /actions` stay open so discovery keeps working. With `CC_MCP_TOKEN` unset the bridge behaves as plain local automation, which is why the port must never be exposed to an untrusted network or a shared machine.
+- `GET /health` reports `"auth": "token" | "none"` so the active mode is always visible.
 
 ---
 
@@ -38,29 +40,30 @@ Refer to GET /actions for the complete list and payload schema.
 ---
 
 ## Quick start
-1. Clone and build:
+
+### Install from a release package (no build step)
+Download the `cocos-mcp-bridge-<version>.zip`, then in Cocos Creator use **Extension → Extension Manager → Install from disk** and select the extracted `cocos-mcp-bridge` folder, or unzip it into `YourGameProject/extensions/cocos-mcp-bridge/`. Enable it in the Extension Manager. No `npm install` is required: `dist/main.js` already contains every dependency.
+
+### Build from source
 ```bash
 git clone https://github.com/JlikSenior/cocos-copilot.git
 cd cocos-copilot
 npm install
 npm run build
 ```
+Then install from disk as above, pointing at the repository root (the directory that contains `package.json`).
 
-2. Install and enable in Cocos Creator:
-- A. Copy or clone this repo into your project under extensions/, e.g. YourGameProject/extensions/cocos-copilot/, run npm install and npm run build in that directory, then enable the extension in the editor's Extension Manager.
-- B. Use "Install from disk" in the Extension Manager and select the repository root folder (the directory that contains package.json), then enable the extension.
-
-3. Verify:
+### Verify
 - Open the editor with the extension enabled and check the Console for:
-  [MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp
-- To change the port, set CC_MCP_PORT before starting the editor.
+  `[MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp`
+- To change the port, set `CC_MCP_PORT` before starting the editor. To require a credential, also set `CC_MCP_TOKEN`.
 
 ---
 
 ## Development and build
 - Source: source/ (key files: main.ts, mcp-host.ts, post-command.ts, actions-schema.ts)
-- Build: npm run build (TypeScript → dist/)
-- Runtime dependencies: @modelcontextprotocol/sdk, express
+- `npm run build` — `tsc` to `dist/`, then `scripts/bundle.js` inlines express and the MCP SDK so `dist/main.js` is self-contained. The bundle step fails the build if those dependencies were not inlined.
+- `npm run build:store` — builds, then produces `cocos-mcp-bridge-<version>.zip` containing only `package.json`, `dist/main.js`, `i18n/`, `LICENSE` and the readmes.
 
 ---
 
@@ -76,7 +79,8 @@ npm run build
 - source/mcp-host.ts — HTTP and MCP mounting (/actions, /command, /mcp)
 - source/post-command.ts — dispatch logic that maps actions to Editor calls
 - source/actions-schema.ts — action list and payload schema
-- docs/TESTING.md, docs/STORE.md
+- scripts/bundle.js — self-contained bundle step
+- scripts/pack-for-store.js — store package builder
 
 ---
 

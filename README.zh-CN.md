@@ -15,14 +15,16 @@ Promoted on LINUX.DO: https://linux.do
 - POST /command —— 调用指定 action（{ "action": string, "payload"?: object }）
 - /mcp —— Streamable HTTP MCP 端点，供像 Cursor 这样的 MCP 客户端使用
 
-每个 action 在 MCP 中对应一个同名工具，扩展通过调用 Editor API 实现具体行为。仓库包含 TypeScript 源码，构建后入口为 dist/main.js。
+每个 action 在 MCP 中对应一个同名工具，扩展通过调用 Editor API 实现具体行为。仓库包含 TypeScript 源码，构建后入口为 dist/main.js；该文件被打包成单文件自包含产物，发布版扩展无需 npm install，也不携带 node_modules。
+
+当前构建共暴露 57 个 action，以编辑器运行后 GET /actions 的返回为准。
 
 ---
 
 ## 限制与安全说明
-- 服务默认仅绑定到 127.0.0.1，仅用于本机自动化。
-- Command API 不强制校验 authToken；请把本桥接视为受信任的本机自动化，不要将端口转发或暴露到不可信网络。
-- 仓库中存在一个未接入主入口的遗留实现目录 source/mcp/，通常可忽略。
+- 服务仅绑定 127.0.0.1，只用于本机自动化。
+- 可选共享密钥：启动编辑器前设置 CC_MCP_TOKEN，即可要求所有会改变状态的操作携带凭证。客户端可用 Authorization: Bearer <token>，对无法设置请求头的工具可用 ?token=<token>。只读的 GET /health 与 GET /actions 保持开放，便于发现。未设置 CC_MCP_TOKEN 时行为与纯本机自动化一致，因此绝不要把端口暴露到不可信网络或多人共用机器。
+- GET /health 会返回 "auth": "token" | "none"，当前鉴权模式始终可见。
 
 ---
 
@@ -38,30 +40,32 @@ Promoted on LINUX.DO: https://linux.do
 ---
 
 ## 快速上手
-1. 克隆并构建：
+
+### 用发布包安装（无需构建）
+下载 cocos-mcp-bridge-<version>.zip，在 Cocos Creator 中打开「扩展 → 扩展管理器 → 从本地安装」，选择解压后的 cocos-mcp-bridge 目录；或直接解压到 YourGameProject/extensions/cocos-mcp-bridge/。在扩展管理器中启用即可。无需 npm install：dist/main.js 已内联全部依赖。
+
+### 从源码构建
 ```bash
 git clone https://github.com/JlikSenior/cocos-copilot.git
 cd cocos-copilot
 npm install
 npm run build
 ```
+然后按上面的方式从本地安装，选择仓库根目录（包含 package.json 的目录）。
 
-2. 在 Cocos Creator 中安装并启用扩展：
-- 方法 A：将仓库复制或克隆到游戏工程的 extensions/ 目录，例如 YourGameProject/extensions/cocos-copilot/，在该目录运行 npm install && npm run build，然后在编辑器的扩展管理器中启用。
-- 方法 B：在扩展管理器中使用“从本地安装（Install from disk）”，选择仓库根目录（包含 package.json 的目录），安装并启用。
-
-3. 验证：在编辑器控制台查找类似启动日志：
+### 验证
+在编辑器控制台查找类似启动日志：
 ```
 [MCP Bridge] listening http://127.0.0.1:18888 — POST /command | GET /actions | MCP /mcp
 ```
-如需修改端口，请在启动编辑器前设置环境变量 CC_MCP_PORT。
+如需修改端口，请在启动编辑器前设置环境变量 CC_MCP_PORT；如需强制凭证校验，同时设置 CC_MCP_TOKEN。
 
 ---
 
 ## 开发与构建
 - 源码位置：source/（主要文件：main.ts、mcp-host.ts、post-command.ts、actions-schema.ts）
-- 构建命令：npm run build（TypeScript → dist/）
-- 运行时依赖：@modelcontextprotocol/sdk、express
+- `npm run build` —— 先 tsc 输出 dist/，再由 scripts/bundle.js 把 express 与 MCP SDK 内联，使 dist/main.js 自包含。若这两个依赖未被内联，构建会直接失败。
+- `npm run build:store` —— 构建后生成 cocos-mcp-bridge-<version>.zip，包内仅含 package.json、dist/main.js、i18n/、LICENSE 与两份 README。
 
 ---
 

@@ -2,10 +2,11 @@
  * Single HTTP server in the extension process: Command API (/command, /actions, …) and MCP Streamable HTTP (/mcp) on one port.
  * MCP tools forward to POST /command on the same host via fetch (no duplicated business logic).
  *
- * Load MCP SDK via absolute paths under node_modules/*.js (not bare require) to avoid Electron ESM / exports issues.
+ * The MCP SDK is required through static relative specifiers (not a bare specifier, not a computed
+ * path) so that the emitted build can be bundled into one self-contained file. That removes the
+ * requirement to ship a 50 MB node_modules folder with the extension.
  */
 import { randomUUID } from "crypto";
-import * as path from "path";
 import type { Server as HttpServer } from "http";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
@@ -13,30 +14,11 @@ import { getActionsInfo } from "./actions-schema";
 import { InMemoryEventStore } from "./in-memory-event-store";
 import { dispatchPostCommand } from "./post-command";
 
-const mcpSdkRoot = path.join(
-  __dirname,
-  "..",
-  "node_modules",
-  "@modelcontextprotocol",
-  "sdk",
-);
 /* eslint-disable @typescript-eslint/no-var-requires */
-const sdkServer = require(path.join(mcpSdkRoot, "dist", "cjs", "server", "index.js"));
-const streamableHttp = require(path.join(
-  mcpSdkRoot,
-  "dist",
-  "cjs",
-  "server",
-  "streamableHttp.js",
-));
-const expressHelper = require(path.join(
-  mcpSdkRoot,
-  "dist",
-  "cjs",
-  "server",
-  "express.js",
-));
-const types = require(path.join(mcpSdkRoot, "dist", "cjs", "types.js"));
+const sdkServer = require("../node_modules/@modelcontextprotocol/sdk/dist/cjs/server/index.js");
+const streamableHttp = require("../node_modules/@modelcontextprotocol/sdk/dist/cjs/server/streamableHttp.js");
+const expressHelper = require("../node_modules/@modelcontextprotocol/sdk/dist/cjs/server/express.js");
+const types = require("../node_modules/@modelcontextprotocol/sdk/dist/cjs/types.js");
 /* eslint-enable @typescript-eslint/no-var-requires */
 
 const { Server } = sdkServer;
@@ -243,12 +225,43 @@ export async function startMcpHost(): Promise<void> {
     next();
   });
 
+  // Optional shared-secret guard. Off by default so existing local setups keep working unchanged.
+  // Set CC_MCP_TOKEN in the environment to require every state-changing request to present it
+  // (Authorization: Bearer <token>, or ?token=<token> for clients that cannot set headers).
+  const authToken = (process.env.CC_MCP_TOKEN || "").trim();
+  if (authToken) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.method === "GET" || req.method === "OPTIONS") {
+        next();
+        return;
+      }
+      const header = req.get("authorization") || "";
+      const bearer = header.toLowerCase().startsWith("bearer ")
+        ? header.slice(7).trim()
+        : "";
+      const fromQuery =
+        typeof req.query.token === "string" ? req.query.token : "";
+      if (bearer === authToken || fromQuery === authToken) {
+        next();
+        return;
+      }
+      res
+        .status(401)
+        .type("application/json")
+        .send({
+          status: "error",
+          error: "unauthorized: missing or invalid CC_MCP_TOKEN",
+        });
+    });
+  }
+
   app.get(["/", "/health"], (_req: Request, res: Response) => {
     res.type("application/json").send(
       JSON.stringify({
         status: "ok",
         service: "cocos-mcp-bridge",
         port,
+        auth: authToken ? "token" : "none",
       }),
     );
   });

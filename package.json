@@ -2,24 +2,23 @@
     "$schema": "./@types/schema/package/index.json",
     "package_version": 2,
     "name": "cocos-mcp-bridge",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "author": "Jlik",
     "editor": ">=3.8.8",
     "scripts": {
-        "preinstall": "node ./scripts/preinstall.js",
-        "build": "tsc",
-        "watch": "tsc -w"
+        "build": "tsc && node scripts/bundle.js",
+        "watch": "tsc -w",
+        "build:store": "npm run build && node scripts/pack-for-store.js"
     },
     "description": "i18n:cocos-mcp-bridge.description",
     "main": "./dist/main.js",
-    "dependencies": {
-        "@modelcontextprotocol/sdk": "^1.27.1",
-        "express": "^5.2.1"
-    },
     "devDependencies": {
         "@cocos/creator-types": "^3.8.0",
+        "@modelcontextprotocol/sdk": "^1.27.1",
         "@types/express": "^5.0.0",
         "@types/node": "^18.17.1",
+        "esbuild": "^0.28.2",
+        "express": "^5.2.1",
         "typescript": "~5.6.3"
     },
     "contributions": {
